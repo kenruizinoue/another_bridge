@@ -287,3 +287,72 @@ def test_failures_behind_ngrok_are_counted_per_real_client() -> None:
         assert call("203.0.113.7", "wrong") == 401
     assert call("203.0.113.7", PHONE) == 429
     assert call("198.51.100.20", PHONE) == 200
+
+
+# ── Tailnet check (ticket 31) ────────────────────────────────────────
+
+LOGIN = "ken@example.com"
+
+
+def _status(app: FastAPI, headers: list[tuple[bytes, bytes]], client: str = "127.0.0.1") -> int:
+    status, _ = _run_asgi(
+        app,
+        {"method": "GET", "path": "/sessions", "raw_path": b"/sessions", "headers": headers, "client": (client, 1)},
+        [],
+    )
+    return status
+
+
+def _serve(login: str | None, key: str = PHONE) -> list[tuple[bytes, bytes]]:
+    """Headers as `tailscale serve` passes them on: the device's tailnet
+    address and, for a signed-in user, the login."""
+    headers = [(b"x-coder-key", key.encode()), (b"x-forwarded-for", b"100.64.0.7")]
+    if login is not None:
+        headers.append((b"tailscale-user-login", login.encode()))
+    return headers
+
+
+def test_tailnet_login_lets_own_devices_through(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANOTHER_BRIDGE_TAILSCALE_LOGIN", LOGIN)
+    app = _app()
+    assert _status(app, _serve(LOGIN)) == 200
+    assert _status(app, _serve("KEN@example.com")) == 200  # case-insensitive
+
+
+def test_tailnet_login_refuses_other_logins_and_public_proxies(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANOTHER_BRIDGE_TAILSCALE_LOGIN", LOGIN)
+    app = _app()
+    assert _status(app, _serve("someone@else.com")) == 401
+    assert _status(app, _serve(None)) == 401  # ngrok: forwarded, no login
+    funnel = [(b"x-coder-key", PHONE.encode()), (b"tailscale-funnel-request", b"?1")]
+    assert _status(app, funnel) == 401
+    assert _status(app, [(b"x-coder-key", PHONE.encode())], client="203.0.113.7") == 401
+
+
+def test_tailnet_refusal_body_and_counts_as_a_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANOTHER_BRIDGE_TAILSCALE_LOGIN", LOGIN)
+    app = _app()
+    resp = TestClient(app).get("/sessions", headers={"X-Coder-Key": PHONE})  # testclient is not localhost
+    assert resp.status_code == 401
+    assert resp.json() == {"detail": "this bridge only answers your own Tailscale devices", "code": "not_tailnet"}
+    for _ in range(10):
+        assert _status(app, _serve(None)) == 401
+    assert _status(app, _serve(LOGIN)) == 429  # same device address, locked for the minute
+
+
+def test_tailnet_check_lets_local_programs_and_health_through(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANOTHER_BRIDGE_TAILSCALE_LOGIN", LOGIN)
+    app = _app()
+    assert _status(app, [(b"x-coder-key", PHONE.encode())]) == 200  # curl on the Mac
+    assert _status(app, [(b"x-coder-key", b"wrong")]) == 401  # the key still applies
+    status, _ = _run_asgi(
+        app, {"method": "GET", "path": "/health", "raw_path": b"/health", "headers": _serve(None), "client": ("127.0.0.1", 1)}, []
+    )
+    assert status == 200
+
+
+def test_tailnet_check_is_off_without_the_variable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ANOTHER_BRIDGE_TAILSCALE_LOGIN", raising=False)
+    assert _status(_app(), _serve(None)) == 200
+    monkeypatch.setenv("ANOTHER_BRIDGE_TAILSCALE_LOGIN", "  ")
+    assert _status(_app(), _serve(None)) == 200

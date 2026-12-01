@@ -142,6 +142,9 @@ class Settings(BaseSettings):
     # here, not erased, so a mistake can be undone by moving it back.
     # Empty means ~/.another_coder/trash/sessions.
     another_bridge_trash_dir: str = ""
+    # Small copies of shared images for the phone's file list (ticket 36).
+    # Empty means ~/.another_coder/thumbs.
+    another_bridge_thumbs_dir: str = ""
 
     # ── Persistence ────────────────────────────────────────────────
     # Empty → resolved to ~/.another_coder/sessions.db at consumer
@@ -293,6 +296,11 @@ ANOTHER_BRIDGE_TRASH_DIR: Path = (
     Path(settings.another_bridge_trash_dir).expanduser()
     if settings.another_bridge_trash_dir
     else Path.home() / ".another_coder" / "trash" / "sessions"
+)
+ANOTHER_BRIDGE_THUMBS_DIR: Path = (
+    Path(settings.another_bridge_thumbs_dir).expanduser()
+    if settings.another_bridge_thumbs_dir.strip()
+    else Path.home() / ".another_coder" / "thumbs"
 )
 ANOTHER_BRIDGE_CLAUDE_SESSIONS_DIR: Path = (
     Path(settings.another_bridge_claude_sessions_dir).expanduser()

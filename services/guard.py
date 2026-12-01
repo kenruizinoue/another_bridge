@@ -1,11 +1,22 @@
 """ASGI guard that runs before every route.
 
-The bridge is reachable over a public ngrok URL, so the cheap attacks are
-stopped here, from the request line and headers alone:
+The phone reaches the bridge through Tailscale (ticket 31): `tailscale
+serve` passes requests from Ken's own devices to 127.0.0.1:8000. Before
+that it was a public ngrok URL. The cheap attacks are stopped here, from
+the request line and headers alone:
 
 1. Throttle. An address with 10 failed key checks in the last minute gets
    429 on everything but `/health` until the minute passes.
-2. Key check. Each path belongs to a surface (see `surface_for`), and the
+2. Tailnet check (ticket 31). With ANOTHER_BRIDGE_TAILSCALE_LOGIN set, a
+   request that came through a proxy must carry the `Tailscale-User-Login`
+   header `tailscale serve` adds, equal to that login. serve sets the
+   header itself and drops a copy sent by the client, so only Ken's own
+   devices pass. A public proxy (ngrok left on, or `tailscale funnel`)
+   adds X-Forwarded-For but no login, so it gets 401. A request made on
+   the Mac straight to 127.0.0.1 has neither header and is let through:
+   a program on the Mac could set the header itself anyway, and the key
+   check below still applies to it.
+3. Key check. Each path belongs to a surface (see `surface_for`), and the
    request needs that surface's key (see `auth.py`). A rejected request
    never has its body read.
 3. Size caps. A Content-Length over the route's cap gets 413 at once; a
@@ -17,6 +28,7 @@ Guard responses use the structured error shape `{"detail", "code"}`.
 from __future__ import annotations
 
 import json
+import os
 import time
 from collections import deque
 from typing import Callable
@@ -69,9 +81,30 @@ def _header(scope: Scope, name: bytes) -> bytes | None:
     return None
 
 
+TAILSCALE_LOGIN_ENV = "ANOTHER_BRIDGE_TAILSCALE_LOGIN"
+
+
+def _proxied(scope: Scope) -> bool:
+    """True unless the request came straight from a program on this Mac."""
+    client = scope.get("client")
+    if not client or client[0] not in _LOCALHOST:
+        return True
+    return _header(scope, b"x-forwarded-for") is not None or _header(scope, b"tailscale-funnel-request") is not None
+
+
+def tailnet_allowed(scope: Scope) -> bool:
+    """The tailnet check: off when ANOTHER_BRIDGE_TAILSCALE_LOGIN is unset."""
+    expected = os.environ.get(TAILSCALE_LOGIN_ENV, "").strip().lower()
+    if not expected or not _proxied(scope):
+        return True
+    login = _header(scope, b"tailscale-user-login")
+    return login is not None and login.decode("latin-1").strip().lower() == expected
+
+
 def client_ip(scope: Scope) -> str:
-    """The caller's address. ngrok connects from localhost and appends the
-    real client to X-Forwarded-For, so the last entry is trusted only then."""
+    """The caller's address. ngrok and `tailscale serve` connect from
+    localhost and append the real client to X-Forwarded-For, so the last
+    entry is trusted only then."""
     client = scope.get("client")
     host = client[0] if client else None
     if host in _LOCALHOST:
@@ -120,6 +153,11 @@ class GuardMiddleware:
         ip = client_ip(scope)
         if self._throttled(ip):
             await _reply(send, 429, "too many failed attempts, wait a minute", "too_many_failed_attempts")
+            return
+
+        if not tailnet_allowed(scope):
+            self._record_failure(ip)
+            await _reply(send, 401, "this bridge only answers your own Tailscale devices", "not_tailnet")
             return
 
         surfaces = (auth.PHONE, auth.AGENT) if surface == ANY else (surface,)

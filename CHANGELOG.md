@@ -8,6 +8,22 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- The phone reaches the bridge over Tailscale: `tailscale serve` publishes
+  it on the tailnet only, and ngrok is off. With
+  `ANOTHER_BRIDGE_TAILSCALE_LOGIN` set, a proxied request must carry the
+  matching `Tailscale-User-Login` header serve adds, else 401
+  `not_tailnet` (counted toward the lockout). Requests made on the Mac
+  straight to 127.0.0.1 are not affected. another_bridge_mobile 1.14.0
+  uses the tailnet address. Ticket 31.
+
+- Lighter file lists: `GET /files/thumb` serves a small JPEG of an image
+  (made once with `sips`, kept in `~/.another_coder/thumbs`), folders list
+  `preview_modified`, and `v` on raw and thumb URLs makes the response
+  cacheable for good. JSON replies of 1 KB or more are gzipped; files and
+  the live stream are not. `GET /sessions/{id}/messages?with_status=true`
+  carries the resume status, so a catch-up check is one request.
+  another_bridge_mobile 1.14.0 uses all three. Ticket 36.
+
 - Sessions started from the phone show in Claude Code's /resume. When a
   phone turn ends and nothing else holds the session, the bridge marks its
   first turn as a terminal one (one value, changed in place). Ticket 33.

@@ -2,13 +2,11 @@
 
 ## Next up (order agreed with Ken, 2026-11-08)
 
-1. Ticket 31: Tailscale, ngrok off (with app ticket 33). Starts when Ken
-   has Tailscale installed and signed in on the Mac and the iPhone.
-2. Keys out of the app: app ticket 3 (Connect screen, key in the Keychain)
+1. Keys out of the app: app ticket 3 (Connect screen, key in the Keychain)
    and app ticket 4 with ticket 14 here (OpenAI through the bridge).
-3. Face ID lock: app ticket 28.
-4. The rest of the security pass: tickets 1, 4 to 13, 15 to 18.
-5. Later: the AnotherTask link ideas (`docs/ANOTHERTASK_LINK_IDEA.txt`)
+2. Face ID lock: app ticket 28.
+3. The rest of the security pass: tickets 1, 4 to 13, 15 to 18.
+4. Later: the AnotherTask link ideas (`docs/ANOTHERTASK_LINK_IDEA.txt`)
    and the items under "Optional, not scheduled".
 
 The sections below started as the v0.4.0 security and quality pass
@@ -181,11 +179,12 @@ can turn into a command line option. After this pass:
 | 28 | Delete a session from the phone | Done (2026-11-05) |
 | 29 | What runs on the Mac, and stop a command | Done (2026-11-05) |
 | 30 | Stop a session wherever it runs | Done (2026-11-05) |
-| 31 | Private network with Tailscale, ngrok off | Todo |
+| 31 | Private network with Tailscale, ngrok off | Done (2026-11-30) |
 | 32 | Start at login with launchd | Done (2026-11-07) |
 | 33 | Phone-made sessions in /resume | Done (2026-11-11) |
 | 34 | Long background work from the phone | Done (2026-11-23) |
 | 35 | Fast chats on big transcripts | Done (2026-11-30) |
+| 36 | Light file lists, one request per check, gzip | Done (2026-11-30) |
 
 ## Phase 1: stop the cheap attacks
 
@@ -972,7 +971,7 @@ Acceptance criteria:
 
 ### Ticket 31 - Private network with Tailscale, ngrok off
 
-Status: Todo (created 2026-11-07).
+Status: Done (2026-11-30). Created 2026-11-07.
 
 Objective:
 
@@ -1039,6 +1038,28 @@ Acceptance criteria:
 - With Tailscale off, and from any other device: no response.
 - The old ngrok URL answers as offline.
 - All tests pass.
+
+Done (2026-11-30):
+
+- Tailscale 1.104.7 on the Mac (App Store app, in Login Items) and the
+  iPhone (VPN On Demand). MagicDNS and HTTPS certificates on. Free
+  Personal plan, no data cap.
+- `tailscale serve --bg 8000` serves
+  `https://<mac>.<tailnet>.ts.net` to the tailnet only.
+  uvicorn listens on 127.0.0.1:8000 only (checked with lsof).
+- Checked with a header echo behind serve: serve sets
+  `Tailscale-User-Login` and `X-Forwarded-For` (the device's tailnet IP)
+  itself and replaces copies the client sends, so the lockout counts per
+  device and the login can't be forged.
+- `ANOTHER_BRIDGE_TAILSCALE_LOGIN` set in `.env` (local only). Over the
+  tailnet: `/health` 200, `/sessions` 200 (gzip, 2.4 KB), no key 401.
+  Through the old ngrok URL: 401 `not_tailnet`. Then `off ngrok`.
+- Ken chose Tailscale only, no ngrok fallback: iOS runs one VPN at a
+  time, so the app shows offline while NordVPN is on.
+- App 1.14.0 (app ticket 33) installed 2026-11-30. Phone turns reached
+  the bridge over Tailscale on home Wi-Fi with ngrok off. Cellular not
+  tried yet.
+- 700 tests pass.
 
 ### Ticket 32 - Start at login with launchd
 
@@ -1260,6 +1281,81 @@ Edge cases:
 Acceptance criteria:
 
 - 665 tests pass.
+
+### Ticket 36 - Light file lists, one request per check, gzip
+
+Status: Done (2026-11-30).
+
+Objective:
+
+- After ticket 35, Ken asked for the rest of the same kind of speedups.
+  Measured on 2026-11-30:
+  - The Files view drew each 44-point thumbnail from the full image
+    (typical 175 KB, one in ten over 870 KB, up to 6 MB), and the log held
+    879 image downloads with not one reused.
+  - During a live turn each catch-up check made two requests (status,
+    then messages), each 0.4 to 0.6 s through ngrok.
+  - JSON replies (9 to 16 KB) went uncompressed.
+- Fix:
+  - `GET /files/thumb?root&path&v` (`services/thumbnails.py`): a JPEG at
+    most 256 px on its longest side, made once with macOS's built-in
+    `sips` (4 at a time) and kept in `~/.another_coder/thumbs`
+    (`ANOTHER_BRIDGE_THUMBS_DIR`), keyed by real path, size, mtime and
+    size setting. Images of 48 KB or less, and any `sips` can't read, are
+    served as they are. Thumbnails nobody asked for in 60 days are deleted
+    at startup. 404 for a file that is not an image.
+  - Folder entries carry `preview_modified`, the cover's own mtime.
+  - `v` (the file's mtime) on `/files/raw` and `/files/thumb` marks the
+    response `private, max-age=31536000, immutable`: a changed file gets
+    a new URL, so the phone keeps what it has. Without `v`, 5 minutes as
+    before.
+  - `GET /sessions/{id}/messages?with_status=true` adds the
+    `/resume/status` body as `status`, read before the page, so a status
+    saying the turn ended always comes with the final reply.
+  - `services/compression.py` gzips complete `application/json` bodies of
+    1 KB or more when the client accepts gzip. Files, ranged video (206)
+    and the live stream pass untouched, which Starlette's own
+    GZipMiddleware would not guarantee for files.
+  - The app uses all of it from another_bridge_mobile 1.14.0.
+
+Timings on the real Mac (2026-11-30, local requests):
+
+| Request | Before | After |
+| --- | --- | --- |
+| 40 covers in `worldken/gta6/covers_v2` | 24.0 MB | 0.6 MB of thumbnails |
+| One thumbnail | full file each visit | 55 ms the first time, 3 ms after, then kept on the phone |
+| Session list (100 cards) | 9.1 KB | 2.4 KB gzipped |
+| Gaming, 50 turns | 13.4 KB | 4.0 KB gzipped |
+| A catch-up check | 2 requests | 1 request |
+
+TDD work (`tests/test_thumbs_status_gzip.py`, a `sips` stand-in since CI
+runs on Linux, plus one test with the real `sips` on a Mac):
+
+- Thumbnails: made once and kept; an edited image gets a new one; small
+  images and failed or missing `sips` give none and leave no files;
+  prune drops unused thumbnails and stale temp files and keeps fresh
+  ones; a hit keeps a thumbnail through prune; the real `sips` makes a
+  small JPEG.
+- HTTP: thumb is a JPEG cached for good with `v` and briefly without;
+  small image comes back as it is; non-image, unshared, missing and
+  keyless requests refused; the original when `sips` fails; raw with `v`
+  still serves ranges; folders list `preview_modified`.
+- `with_status`: equals `/resume/status`, shows a running turn, absent
+  without the flag, 404 for an unknown session.
+- Gzip: big JSON compressed with `Vary`; small JSON, text, the event
+  stream, streamed JSON, files, ranged video and already-encoded bodies
+  untouched; nothing without `Accept-Encoding: gzip`; wired into the app.
+
+Edge cases:
+
+- Transparent pixels come out white in a thumbnail (JPEG has no
+  transparency).
+- A chat path opened in the viewer has no known mtime, so it gets no `v`
+  and the old 5-minute caching.
+
+Acceptance criteria:
+
+- 700 tests pass.
 
 ## Optional, not scheduled
 

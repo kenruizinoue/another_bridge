@@ -20,15 +20,23 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 
 from auth import validate_keys, verify_any_key, verify_api_key, verify_phone_key
-from config import ANOTHER_BRIDGE_FILE_ROOTS, ANOTHER_BRIDGE_NEW_SESSION_CWD, ANOTHER_BRIDGE_TERMINAL_APP, CLAUDE_MODEL
+from config import (
+    ANOTHER_BRIDGE_FILE_ROOTS,
+    ANOTHER_BRIDGE_NEW_SESSION_CWD,
+    ANOTHER_BRIDGE_TERMINAL_APP,
+    ANOTHER_BRIDGE_THUMBS_DIR,
+    CLAUDE_MODEL,
+)
 from routers import auth as auth_router, chat, files, github, health, implementation, jobs, planning, processes, repos, sessions, tts
 from services import mac_terminal
+from services.compression import JSONGzipMiddleware
 from services.file_roots import FileBrowser, parse_roots
 from services.guard import GuardMiddleware
 from services.claude_runner import probe_claude_binary
 from services.rate_limiter import limiter
 from services.reaper import build_default_reaper
 from services.session_index import session_index
+from services.thumbnails import Thumbnails
 
 logging.basicConfig(format="%(message)s", level=logging.INFO)
 log = structlog.get_logger()
@@ -43,14 +51,22 @@ log = structlog.get_logger()
 # background thread on every test collection. The TestClient(app)
 # fixture used in production-style tests would still trigger startup;
 # none of our tests bind to ``main.app`` for that reason.
-def _warm_sessions() -> None:
+def _warm_sessions(thumbs: Thumbnails | None = None) -> None:
     started = time.monotonic()
     try:
         session_index.warm()
     except Exception as err:  # a failed warm-up only costs the first request time
         log.warning("sessions.warm_failed", error=str(err))
-        return
-    log.info("sessions.warmed", seconds=round(time.monotonic() - started, 1))
+    else:
+        log.info("sessions.warmed", seconds=round(time.monotonic() - started, 1))
+    if thumbs is not None:
+        try:
+            removed = thumbs.prune()
+        except Exception as err:  # pragma: no cover - a full disk at worst
+            log.warning("thumbs.prune_failed", error=str(err))
+        else:
+            if removed:
+                log.info("thumbs.pruned", removed=removed)
 
 
 @asynccontextmanager
@@ -60,6 +76,7 @@ async def lifespan(_app: FastAPI):
     validate_keys()
     mac_terminal.validate_config(ANOTHER_BRIDGE_TERMINAL_APP, ANOTHER_BRIDGE_NEW_SESSION_CWD)
     _app.state.file_browser = FileBrowser(parse_roots(ANOTHER_BRIDGE_FILE_ROOTS))
+    _app.state.thumbnails = Thumbnails(ANOTHER_BRIDGE_THUMBS_DIR)
     log.info("server.started", model=CLAUDE_MODEL, file_roots=[r["name"] for r in _app.state.file_browser.roots()])
     # Operator UX: probe `claude --version` at boot so a missing /
     # broken CLI surfaces in the startup log rather than at first
@@ -80,8 +97,11 @@ async def lifespan(_app: FastAPI):
     reaper = build_default_reaper()
     reaper.start()
     # Read every session card (and the newest chats) now, so the phone's
-    # first list and chat after a restart don't wait on it (ticket 35).
-    threading.Thread(target=_warm_sessions, name="session-warm", daemon=True).start()
+    # first list and chat after a restart don't wait on it (ticket 35),
+    # then drop thumbnails nobody asked for in a while (ticket 36).
+    threading.Thread(
+        target=_warm_sessions, args=(_app.state.thumbnails,), name="session-warm", daemon=True
+    ).start()
     try:
         yield
     finally:
@@ -102,6 +122,9 @@ app = FastAPI(lifespan=lifespan)
 # webhook bridge consumed by the platform's server, not a browser,
 # so a CORS policy would be misleading.
 app.state.limiter = limiter
+# Innermost: gzip for JSON bodies only, never files or the live stream
+# (ticket 36, services/compression.py).
+app.add_middleware(JSONGzipMiddleware)
 app.add_middleware(SlowAPIMiddleware)
 # Added last so it runs first: the key check and size caps happen before
 # rate limiting, routing or any body read. See services/guard.py.

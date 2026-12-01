@@ -18,7 +18,7 @@ When wired up:
 
 - **Python 3.10+**
 - **[Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code/quickstart)** — `npm install -g @anthropic-ai/claude-code`. Confirm `claude --version` works.
-- **[ngrok](https://ngrok.com/download)** — free account is enough.
+- **[Tailscale](https://tailscale.com/download)** on the Mac and the phone, signed in to the same account, with MagicDNS and HTTPS Certificates on (admin console, DNS page). ngrok is only a fallback (ticket 31).
 - **A GitHub fine-grained PAT** with these permissions on the target repo:
   - `Issues: Read`
   - `Pull requests: Read and write`
@@ -108,22 +108,37 @@ curl http://127.0.0.1:8000/health
 #  "session_store_reachable":true}
 ```
 
-### 4. Expose via ngrok
+### 4. Reach it from your phone with Tailscale
+
+`tailscale serve` publishes the bridge on your tailnet only, at
+`https://<mac>.<tailnet>.ts.net`, with a real certificate. uvicorn stays
+on 127.0.0.1:8000. The setting survives restarts.
 
 ```bash
-ngrok http 8000
+TS=/Applications/Tailscale.app/Contents/MacOS/Tailscale
+$TS serve --bg 8000        # once
+$TS serve status           # shows the https address
 ```
 
-Copy the HTTPS URL (e.g. `https://abc-123.ngrok-free.dev`).
+Never use `tailscale funnel`, which makes the bridge public again. Put
+your Tailscale login in `.env` as `ANOTHER_BRIDGE_TAILSCALE_LOGIN`: a
+proxied request must then carry the `Tailscale-User-Login` header serve
+adds, so ngrok or funnel traffic gets 401 even with the right key
+(ticket 31). The phone needs Tailscale on; iOS runs one VPN at a time.
+
+Fallback, only if the phone can't use Tailscale: `ngrok http 8000`, and
+unset `ANOTHER_BRIDGE_TAILSCALE_LOGIN` while you use it.
 
 ### Keep it running (macOS)
 
-Run the server and ngrok as launchd services: macOS starts both when you
-log in and starts either again if it stops. Put your fixed ngrok URL in
-`.env` as `ANOTHER_BRIDGE_NGROK_URL`, then:
+Run the server as a launchd service: macOS starts it when you log in and
+starts it again if it stops. Tailscale starts at login by itself (its
+app's "Launch at login" setting) and keeps the serve setting. The ngrok
+service is off since ticket 31; it is only needed for the fallback, with
+your fixed ngrok URL in `.env` as `ANOTHER_BRIDGE_NGROK_URL`.
 
 ```bash
-python3 -I scripts/bridge_service.py on              # install and start both
+python3 -I scripts/bridge_service.py on server       # install and start the server
 python3 -I scripts/bridge_service.py status          # running? pid, health, url
 python3 -I scripts/bridge_service.py restart server  # load new code
 python3 -I scripts/bridge_service.py off             # stop both, no start at login

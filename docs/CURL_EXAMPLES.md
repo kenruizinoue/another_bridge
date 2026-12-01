@@ -7,7 +7,7 @@ hand-driving the API without spinning up the AnotherAgent platform.
 Set these once per shell session:
 
 ```bash
-export CODER_URL=http://127.0.0.1:8000          # or your ngrok URL
+export CODER_URL=http://127.0.0.1:8000          # or https://<mac>.<tailnet>.ts.net from another tailnet device
 export CODER_KEY=<your ANOTHER_CODER_API_KEY>
 ```
 

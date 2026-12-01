@@ -44,13 +44,22 @@ the weakest link inside that boundary.
 ```
 [outside]                                              [inside]
                   │                                     │
-   public ngrok URL│   X-Coder-Key check               │ Claude Code
-   anyone scanning│  → if it matches, you're in.       │ runs with
-   the internet  │  → if it doesn't, 401 + bucket      │ your shell
-                 │     accounting via slowapi.         │ user perms,
-                 │                                     │ inside
-                 │                                     │ WORKSPACE_ROOT.
+   your tailnet   │   Tailscale-User-Login check        │ Claude Code
+   only (tailscale│  → login must be yours (ticket 31)  │ runs with
+   serve); other  │   X-Coder-Key check                 │ your shell
+   devices never  │  → if it matches, you're in.        │ user perms,
+   reach the port │  → if not, 401 + lockout per device │ inside
+                  │                                     │ WORKSPACE_ROOT.
 ```
+
+Since ticket 31 (2026-11-30) the phone reaches the bridge through
+Tailscale, not a public ngrok URL. `tailscale serve` passes requests from
+your own devices to 127.0.0.1:8000 and adds `Tailscale-User-Login`; with
+`ANOTHER_BRIDGE_TAILSCALE_LOGIN` set, a proxied request without that
+login gets 401. Requests made on the Mac straight to 127.0.0.1 skip that
+check (a program on the Mac could set the header anyway) and still need
+the key. The key is still required on every request: it stays the gate
+for anything on the Mac itself.
 
 Everything outside the line is hostile by default. Everything inside
 runs as your local user with `--dangerously-skip-permissions` and full
@@ -208,10 +217,11 @@ second integration at it).
 
 ### Network-level threats
 
-ngrok hides your home IP but doesn't gate access. The HTTPS URL is
-public. Treat it as semi-public — search engines and scanners will
-find it eventually. The `X-Coder-Key` is what keeps people out, not
-the URL's obscurity.
+Over Tailscale (ticket 31) the bridge has no public address: only
+devices signed in to your tailnet can open a connection, and the login
+check refuses anything that arrives through another proxy. If you fall
+back to ngrok, the URL is public again: scanners will find it, and the
+`X-Coder-Key` is then the only thing that keeps people out.
 
 ---
 
@@ -223,7 +233,9 @@ For a single-operator demo / personal-productivity use:
 ✓ Set ANOTHER_CODER_API_KEY (32 bytes via secrets.token_urlsafe)
 ✓ Set WORKSPACE_ROOT to a directory you'd be OK losing
 ✓ Set CLAUDE_BIN_PATH if you use NVM / nodenv / asdf
-✓ Stop ngrok when not actively using the bridge
+✓ Reach it over Tailscale (`tailscale serve`), never `tailscale funnel`
+✓ Set ANOTHER_BRIDGE_TAILSCALE_LOGIN to your Tailscale login
+✓ Keep ngrok off; if you fall back to it, stop it when done
 ✓ Rotate the key whenever you suspect exposure (screenshots, logs, etc.)
 ✓ Don't paste the key into LLM chats
 ```

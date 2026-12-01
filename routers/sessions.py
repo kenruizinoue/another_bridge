@@ -845,6 +845,10 @@ def get_session_messages(
         description="exclusive lower-bound turn index; only newer turns are returned",
     ),
     limit: int = Query(default=50, ge=1, le=200),
+    with_status: bool = Query(
+        default=False,
+        description="also return /resume/status as `status`, read before the page",
+    ),
 ) -> dict[str, Any]:
     """One NEWEST-FIRST page of a conversation's renderable turns, for an
     inverted chat list. The transcript is filtered server-side (tool
@@ -856,12 +860,20 @@ def get_session_messages(
 
     Catching up (ticket 35): ``after`` = the newest index the phone has;
     only newer turns come back (none when nothing changed), and the
-    response echoes ``after``. 422 with ``before``."""
+    response echoes ``after``. 422 with ``before``.
+
+    One request per check (ticket 36): ``with_status`` adds the
+    ``/resume/status`` body as ``status``. It is read before the page, as
+    the phone used to read it, so a status saying the turn ended always
+    comes with a page that holds the final reply."""
     if before is not None and after is not None:
         raise HTTPException(status_code=422, detail="use before or after, not both")
+    status = _resume_status(session_id) if with_status else None
     page = session_index.get_messages(session_id, before=before, after=after, limit=limit)
     if page is None:
         raise HTTPException(status_code=404, detail=f"session not found: {session_id}")
+    if status is not None:
+        page["status"] = status
     return page
 
 
@@ -1216,6 +1228,10 @@ def resume_status(request: Request, session_id: str) -> dict[str, Any]:
     pulling the transcript while ``running or queued``; when BOTH are empty
     the conversation has fully advanced. Cheap in-memory read — safe to
     poll."""
+    return _resume_status(session_id)
+
+
+def _resume_status(session_id: str) -> dict[str, Any]:
     started = _resume_started_at(session_id)
     queued = _queued(session_id)
     inp = turn_input.get(session_id)

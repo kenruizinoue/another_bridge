@@ -181,13 +181,16 @@ class FileBrowser:
             return None
         rel = self._rel(root, logical_dir / entry.name)
         if real.is_dir():
+            preview, preview_modified = self._preview(real, rel)
             return {
                 "name": entry.name,
                 "path": rel,
                 "kind": "dir",
                 "size": None,
                 "modified": st.st_mtime,
-                "preview": self._preview(real, rel),
+                "preview": preview,
+                # The cover's own modified time, for its cache key (ticket 36).
+                "preview_modified": preview_modified,
             }
         if not real.is_file():
             return None
@@ -199,18 +202,22 @@ class FileBrowser:
             "modified": st.st_mtime,
         }
 
-    def _preview(self, real_dir: Path, rel_dir: str) -> str | None:
-        """A cover image for a folder card: an image named like a cover."""
+    def _preview(self, real_dir: Path, rel_dir: str) -> tuple[str | None, float | None]:
+        """A cover image for a folder card (an image named like a cover)
+        and its modified time, or (None, None)."""
         try:
             with os.scandir(real_dir) as it:
-                names = sorted(e.name for e in it if e.is_file() and not _is_hidden(e.name))
+                files = {e.name: e for e in it if e.is_file() and not _is_hidden(e.name)}
         except OSError:
-            return None
-        images = [n for n in names if kind_of(n)[0] == "image"]
-        covers = [n for n in images if "cover" in n.lower()]
+            return None, None
+        covers = sorted(n for n in files if kind_of(n)[0] == "image" and "cover" in n.lower())
         if not covers:
-            return None
-        return f"{rel_dir}/{covers[0]}" if rel_dir else covers[0]
+            return None, None
+        try:
+            modified = files[covers[0]].stat().st_mtime
+        except OSError:
+            modified = None
+        return (f"{rel_dir}/{covers[0]}" if rel_dir else covers[0]), modified
 
     # ── Files ───────────────────────────────────────────────────────
 
