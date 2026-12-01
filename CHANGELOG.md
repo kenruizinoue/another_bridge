@@ -122,6 +122,25 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Chats open and update fast however big the transcript is. The bridge
+  reads only the lines added since the last request instead of the whole
+  file (4.6 s per poll on the 2.6 GB Gaming session, now about 1 ms), cuts
+  base64 screenshots out before decoding, takes the model from the same
+  reading (4.3 s per send before), skips subagent files, keeps turn lists
+  for the 20 latest chats, and reads every card and the 5 newest chats at
+  startup. `GET /sessions/{id}/messages?after=<index>` returns only newer
+  turns and echoes `after` (422 with `before`); another_bridge_mobile
+  1.13.0 uses it. Ticket 35.
+
+- Long background work asked for from the phone (a reel builder agent, a
+  background render) is no longer cut 10 minutes after the reply. Phone
+  turns run with `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` set from
+  `ANOTHER_BRIDGE_BACKGROUND_WAIT_SECONDS` (default 3 hours), the bridge
+  tracks claude's background agents, and its 2 minute stop for a finished
+  turn now ends only a turn kept alive by a server or by nothing. Work
+  still running at the limit plus 5 minutes is ended. Blocking voice turns
+  get their own note (they end after 5 minutes). Ticket 34.
+
 - `/processes` and `/processes/{pid}/stop` answered 401 to the phone key:
   the guard sent the new path to the AnotherAgent surface. `processes` is
   now a phone segment, with surface tests (2026-11-07).
@@ -149,6 +168,9 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- The ngrok service reads its authtoken from the macOS Keychain
+  (`another-bridge-ngrok-authtoken`) and runs with its own token-free
+  config, `~/.another_coder/ngrok_service.yml`. No file holds the token.
 - The fallback model for phone turns (`ANOTHER_CODER_RESUME_MODEL`) is now
   `claude-opus-5-5` instead of `claude-opus-4-8`. It applies only to
   sessions with no model recorded; others keep their last model.

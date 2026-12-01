@@ -32,6 +32,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from config import (
+    ANOTHER_BRIDGE_BACKGROUND_WAIT_SECONDS,
     ANOTHER_BRIDGE_LINGER_SECONDS,
     ANOTHER_BRIDGE_TRASH_DIR,
     ANOTHER_BRIDGE_MAX_RUNNING_TURNS,
@@ -184,41 +185,73 @@ VOICE_SPEECH_SCHEMA_JSON = json.dumps(VOICE_SPEECH_SCHEMA)
 MAC_VOICE_TOOLS = "mcp__plugin_voicemode_voicemode__*,mcp__voicemode__*"
 
 
-# Every phone turn is a one-off headless `claude -p`. Background work it
-# starts is stopped when that process exits: on 2026-11-04 a reel builder
-# agent launched from the phone was cut ("[Request interrupted by user]")
-# exactly 10 minutes after the turn's reply, and the reel stalled. The
-# phone streams a turn live with no deadline, so long work belongs in the
-# turn itself (ticket 24).
-PHONE_TURN_NOTE = (
-    "This turn was sent from Ken's phone through another_bridge and runs as a "
-    "one-off headless claude -p process. Background work started in this turn "
-    "(the Agent tool or Bash with run_in_background) is stopped about 10 minutes "
-    "after your final reply, when this process exits. Run anything that may take "
-    "longer in the foreground of this turn, without run_in_background, and reply "
-    "when it is finished. The phone shows the turn live and has no time limit. "
+# Every phone turn is a one-off headless `claude -p`. By default it stops
+# background work 10 minutes after its last reply: on 2026-11-04 and again
+# on 2026-11-23 a reel builder agent launched from the phone was cut that
+# way. Agents always run in the background in this Claude Code, so asking
+# for foreground work (ticket 24) could not help. Phone turns now get a
+# longer limit (ticket 34, ``_phone_env``) and the note says so.
+def _wait_words(seconds: int) -> str:
+    if seconds % 3600 == 0:
+        hours = seconds // 3600
+        return f"{hours} hour{'s' if hours != 1 else ''}"
+    return f"{max(1, seconds // 60)} minutes"
+
+
+_NO_SERVERS = (
     "Don't leave servers or watchers running when you reply (shopify theme dev, "
     "npm run dev, a preview server): Ken is on his phone and can't open "
     "localhost, and the bridge ends this process about 2 minutes after your "
-    "reply if anything keeps it alive. For a preview, give a link that works "
-    "from the phone instead (for a Shopify theme, an unpublished theme's preview "
-    "URL)."
+    "reply when only a server keeps it alive. For a preview, give a link that "
+    "works from the phone instead (for a Shopify theme, an unpublished theme's "
+    "preview URL)."
+)
+
+# Streamed text turns (the app's chat, new sessions, the queue).
+PHONE_TURN_NOTE = (
+    "This turn was sent from Ken's phone through another_bridge and runs as a "
+    "one-off headless claude -p process. Background agents and background "
+    "commands (the Agent tool, Bash with run_in_background) keep running after "
+    f"your reply for up to {_wait_words(ANOTHER_BRIDGE_BACKGROUND_WAIT_SECONDS)}. "
+    "When one finishes you continue in this same process and Ken sees your "
+    "follow-up on the phone, so a long job such as a reel build can run in the "
+    "background: say in your reply that it continues and that you will report "
+    "when it is done. " + _NO_SERVERS
+)
+
+# Blocking turns (voice, and the older POST /resume): the request waits for
+# the whole process and ends it at ANOTHER_CODER_RESUME_TIMEOUT_SECONDS.
+SHORT_TURN_NOTE = (
+    "This turn was sent from Ken's phone through another_bridge and runs as a "
+    "one-off headless claude -p process that is ended "
+    f"{_wait_words(ANOTHER_CODER_RESUME_TIMEOUT_SECONDS)} after it starts, background work "
+    "included. Keep it short and don't start background agents or background "
+    "commands; for long work, ask Ken to send it as a text message. " + _NO_SERVERS
 )
 
 
-def _phone_flags() -> list[str]:
+def _phone_env() -> dict[str, str]:
+    """The environment of every phone turn: the bridge's own, plus the
+    longer background limit (``claude -p`` reads it at start)."""
+    return {
+        **os.environ,
+        "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": str(ANOTHER_BRIDGE_BACKGROUND_WAIT_SECONDS * 1000),
+    }
+
+
+def _phone_flags(note: str = PHONE_TURN_NOTE) -> list[str]:
     """Flags for every phone-driven turn, new or resumed."""
-    return ["--disallowed-tools", MAC_VOICE_TOOLS, "--append-system-prompt", PHONE_TURN_NOTE]
+    return ["--disallowed-tools", MAC_VOICE_TOOLS, "--append-system-prompt", note]
 
 
-def _resume_flags(session_id: str) -> list[str]:
+def _resume_flags(session_id: str, note: str = PHONE_TURN_NOTE) -> list[str]:
     """Base flags for every mobile-driven resume."""
-    return ["--resume", session_id] + _phone_flags()
+    return ["--resume", session_id] + _phone_flags(note)
 
 
 def _voice_flags(session_id: str) -> list[str]:
-    """Extra flags for a schema-guaranteed voice turn."""
-    return _resume_flags(session_id) + ["--json-schema", VOICE_SPEECH_SCHEMA_JSON]
+    """Extra flags for a schema-guaranteed voice turn (a blocking one)."""
+    return _resume_flags(session_id, SHORT_TURN_NOTE) + ["--json-schema", VOICE_SPEECH_SCHEMA_JSON]
 
 
 def _voice_result(stdout: str) -> tuple[str, str | None]:
@@ -427,6 +460,7 @@ def _publish_line(run: live_runs.LiveRun, raw: str, inp: "turn_input.TurnInput |
         run.publish("text", {"chunk": chunk})
         return
     if inp is not None:
+        inp.saw_task(event)
         inp.saw_line(event.get("type") == "result")
         if event.get("type") == "result":
             inp.close()
@@ -467,7 +501,7 @@ def _open_turn(session_id: str, args: list[str], cwd: str, job_id: str, message:
     and write the first message. The input is dropped by _end_resume when
     claude exits, not when this block ends (a phone that disconnects must
     still be able to send into the turn after re-attaching)."""
-    with claude_runner.streaming_subprocess_open(args, cwd=cwd, job_id=job_id) as proc:
+    with claude_runner.streaming_subprocess_open(args, cwd=cwd, job_id=job_id, env=_phone_env()) as proc:
         inp = turn_input.TurnInput(getattr(proc, "stdin", None))
         turn_input.register(session_id, inp)
         with _jobs_guard:
@@ -486,25 +520,49 @@ def _open_turn(session_id: str, args: list[str], cwd: str, job_id: str, message:
 _turn_jobs: dict[str, str] = {}
 _jobs_guard = threading.Lock()
 LINGER_POLL_SECONDS = 5.0
+# How often a finished turn whose background command still runs is checked
+# again (a ps and an lsof each time).
+BACKGROUND_POLL_SECONDS = 15.0
+# Past the background limit, claude's own ceiling stops its agents and
+# replies; the bridge waits this much longer before ending the process.
+OVERDUE_GRACE_SECONDS = 300
 
 
 def _end_if_lingering(session_id: str, inp: "turn_input.TurnInput", proc, job_id: str) -> None:
-    """Watch one turn's process: once its reply is done and it printed
-    nothing for ANOTHER_BRIDGE_LINGER_SECONDS, end it (SIGTERM to its
-    process group, then SIGKILL), so the session and its queue move on.
-    The reply is already in the transcript."""
+    """Watch one turn's process after its reply (tickets 27 and 34).
+
+    Background work the turn started may keep running: an agent (claude
+    reports it), or a background command that is not a server (a render, a
+    build: anything in its own process group that doesn't listen on a TCP
+    port). Once the reply is done, no agent works, claude printed nothing
+    for ANOTHER_BRIDGE_LINGER_SECONDS and only a server (or nothing) keeps
+    the process alive, it is ended (SIGTERM to its process group, then
+    SIGKILL, and to the groups it left), so the session and its queue move
+    on. A process still alive ANOTHER_BRIDGE_BACKGROUND_WAIT_SECONDS (plus
+    a grace) after its last reply is ended too. The reply is already in
+    the transcript."""
     poll = getattr(proc, "poll", None)
     if poll is None:
         return  # a test double without a real process
+    pid = getattr(proc, "pid", None)
+    told = False
     while poll() is None:
-        if inp.lingering(ANOTHER_BRIDGE_LINGER_SECONDS):
-            pid = getattr(proc, "pid", None)
-            left = claude_runner.descendant_groups(pid) if isinstance(pid, int) else []
-            log.warning("resume.lingering_ended", session_id=session_id, job_id=job_id, background_groups=left)
-            job_manager.cancel(job_id)
-            claude_runner.end_groups(left)  # what it left in the background
-            return
-        time.sleep(LINGER_POLL_SECONDS)
+        overdue = inp.overdue(ANOTHER_BRIDGE_BACKGROUND_WAIT_SECONDS + OVERDUE_GRACE_SECONDS)
+        if not overdue and not inp.lingering(ANOTHER_BRIDGE_LINGER_SECONDS):
+            time.sleep(LINGER_POLL_SECONDS)
+            continue
+        left = claude_runner.descendant_groups(pid) if isinstance(pid, int) else []
+        if not overdue and left and not claude_runner.groups_listening(left):
+            if not told:
+                log.info("resume.background_running", session_id=session_id, job_id=job_id, background_groups=left)
+                told = True
+            time.sleep(BACKGROUND_POLL_SECONDS)
+            continue
+        event = "resume.overdue_ended" if overdue else "resume.lingering_ended"
+        log.warning(event, session_id=session_id, job_id=job_id, background_groups=left)
+        job_manager.cancel(job_id)
+        claude_runner.end_groups(left)  # what it left in the background
+        return
 
 
 def _spawn_streaming(session_id: str, cwd: str, message: str, images: list, job_id: str):
@@ -782,6 +840,10 @@ def get_session_messages(
         default=None, ge=0,
         description="exclusive upper-bound turn index; omit for the latest page",
     ),
+    after: int | None = Query(
+        default=None, ge=0,
+        description="exclusive lower-bound turn index; only newer turns are returned",
+    ),
     limit: int = Query(default=50, ge=1, le=200),
 ) -> dict[str, Any]:
     """One NEWEST-FIRST page of a conversation's renderable turns, for an
@@ -790,8 +852,14 @@ def get_session_messages(
     the raw multi-MB event log. 404 when the session id matches no file.
 
     Paging older: start with no ``before`` (latest page), then pass the
-    returned ``next_before`` to walk toward the first message."""
-    page = session_index.get_messages(session_id, before=before, limit=limit)
+    returned ``next_before`` to walk toward the first message.
+
+    Catching up (ticket 35): ``after`` = the newest index the phone has;
+    only newer turns come back (none when nothing changed), and the
+    response echoes ``after``. 422 with ``before``."""
+    if before is not None and after is not None:
+        raise HTTPException(status_code=422, detail="use before or after, not both")
+    page = session_index.get_messages(session_id, before=before, after=after, limit=limit)
     if page is None:
         raise HTTPException(status_code=404, detail=f"session not found: {session_id}")
     return page
@@ -839,7 +907,7 @@ def resume_session(request: Request, session_id: str, body: ResumeRequest) -> di
                 model=model,
                 output_format="json" if body.voice else "stream-json",
                 extra_flags=_voice_flags(session_id) if body.voice
-                else ["--verbose"] + _resume_flags(session_id),
+                else ["--verbose"] + _resume_flags(session_id, SHORT_TURN_NOTE),
             )
             result = claude_runner.run_blocking_stdin(
                 args, cwd=cwd, timeout_seconds=ANOTHER_CODER_RESUME_TIMEOUT_SECONDS,
@@ -848,7 +916,7 @@ def resume_session(request: Request, session_id: str, body: ResumeRequest) -> di
         else:
             args = claude_runner.build_claude_args(
                 prompt=message, model=model, output_format="json",
-                extra_flags=_voice_flags(session_id) if body.voice else _resume_flags(session_id),
+                extra_flags=_voice_flags(session_id) if body.voice else _resume_flags(session_id, SHORT_TURN_NOTE),
             )
             result = claude_runner.run_blocking(
                 args, cwd=cwd, timeout_seconds=ANOTHER_CODER_RESUME_TIMEOUT_SECONDS, job_id=job.job_id

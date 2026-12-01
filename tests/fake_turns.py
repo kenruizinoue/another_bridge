@@ -73,10 +73,10 @@ def install(monkeypatch, router, lines=None, *, calls: list | None = None, sink:
     lines = lines if lines is not None else ['{"type": "result"}\n']
 
     @contextlib.contextmanager
-    def fake_open(args, cwd, job_id):
+    def fake_open(args, cwd, job_id, env=None):
         proc = FakeProc(list(lines), sink)
         if calls is not None:
-            calls.append({"args": args, "cwd": cwd, "proc": proc})
+            calls.append({"args": args, "cwd": cwd, "proc": proc, "env": env})
         if on_spawn is not None:
             on_spawn(args, cwd)
         yield proc
@@ -118,7 +118,7 @@ def install_controlled(monkeypatch, router, procs: list):
     """Every spawn gets a ControlledProc, appended to ``procs``."""
 
     @contextlib.contextmanager
-    def fake_open(args, cwd, job_id):
+    def fake_open(args, cwd, job_id, env=None):
         proc = ControlledProc()
         procs.append(proc)
         yield proc

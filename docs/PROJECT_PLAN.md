@@ -184,6 +184,8 @@ can turn into a command line option. After this pass:
 | 31 | Private network with Tailscale, ngrok off | Todo |
 | 32 | Start at login with launchd | Done (2026-11-07) |
 | 33 | Phone-made sessions in /resume | Done (2026-11-11) |
+| 34 | Long background work from the phone | Done (2026-11-23) |
+| 35 | Fast chats on big transcripts | Done (2026-11-30) |
 
 ## Phase 1: stop the cheap attacks
 
@@ -1122,6 +1124,142 @@ Edge cases:
 Acceptance criteria:
 
 - 623 tests pass. AnotherStorage passes the ported check.
+
+### Ticket 34 - Long background work from the phone
+
+Status: Done (2026-11-23).
+
+Objective:
+
+- A reel (or any long job) asked for from the phone finishes, and Ken gets
+  the follow-up reply in the same chat. On 2026-11-23 a lemonade reel fix
+  sent from the phone was cut at 11:11, 10 minutes after the turn's reply.
+- Cause, read in Claude Code 2.1.330: `claude -p` stops background tasks
+  10 minutes after its last turn (`CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`,
+  default 600000; it prints "Background tasks still running ...; stopping
+  them"). Agents always run in the background in this Claude Code, so the
+  ticket 24 note ("run long work in the foreground") could not help a reel,
+  which uses a builder agent. The bridge log showed no linger stop.
+- Fix:
+  - Every streamed phone turn starts with
+    `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` set from
+    `ANOTHER_BRIDGE_BACKGROUND_WAIT_SECONDS` (default 3 hours).
+  - The bridge tracks claude's `task_started` / `task_notification`
+    events. A finished turn with a background agent still working is never
+    "lingering", even when it prints nothing for minutes (a probe agent was
+    silent for 42 s).
+  - The ticket 27 linger stop now ends a finished, quiet turn only when
+    what it left is a server (a process group listening on a TCP port,
+    `groups_listening`) or nothing. A background render or build keeps it.
+  - Whatever is still alive the background limit plus 5 minutes after the
+    last reply is ended (`resume.overdue_ended`).
+  - The phone note says background work runs up to 3 hours and Claude
+    reports back in the same turn. Blocking turns (voice, the older POST
+    /resume) end after 5 minutes, so they get their own short note.
+
+Verified with two Haiku probes that mimic a phone turn (stdin closed at
+the first result, an agent running a 45 s command): with the limit at 15 s
+claude stopped the agent 15 s after its reply; with it raised the agent
+finished, claude replied "FINISHED 4242" in the same process and exited.
+
+TDD work (`tests/test_turn_input_and_queue.py`,
+`tests/test_new_session_and_open.py`):
+
+- A running agent is never lingering; its notification (or a
+  `task_updated` to a done status) ends it; a background shell is not an
+  agent; overdue counts from the last reply.
+- A quiet background agent keeps the turn; a non-server background
+  command keeps it; a server is still ended; work past the limit is ended.
+- `groups_listening` tells a server from a job and falls back to ending
+  when lsof can't answer.
+- Streamed turns carry the limit in their environment (the bridge's own
+  plus the variable); blocking and voice turns carry the short note.
+
+Edge cases:
+
+- While the background work runs the session shows working and queued
+  messages wait, up to the limit.
+- A watcher with no port (tsc --watch) keeps a turn until the limit; the
+  note asks Claude not to leave one.
+
+Acceptance criteria:
+
+- 634 tests pass.
+
+### Ticket 35 - Fast chats on big transcripts
+
+Status: Done (2026-11-30).
+
+Objective:
+
+- The phone stays quick as chats grow. Ken found the app slow on
+  2026-11-29. Measured on the Mac that day: 31 sessions take 6.4 GB; the
+  Gaming session is 2.6 GB (96% screenshots), AnotherSystems 476 MB.
+- Causes:
+  - Every request on a changed transcript re-read the whole file: 4.5 s
+    for Gaming on each phone poll during a live turn (every 3 to 15 s),
+    plus a second full read for the model on every send (4.3 s), with
+    Python's lock held so other requests waited too.
+  - The first session list after a restart read all 6.4 GB (15 s).
+  - Every lookup by id and every list scanned all 342 `.jsonl` files, 311
+    of them subagent transcripts that are never shown.
+- Fix (`services/transcript_reader.py`, `services/session_index.py`):
+  - Each transcript's card and turn list are kept current by reading only
+    the lines added since the last request. A torn last line waits; a
+    file that shrinks, is replaced or changes before the stopping point is
+    read again from the top.
+  - Base64 screenshots are cut out of a line before it is decoded. Each
+    screenshot is stored twice (`"data"` for the model and `"base64"` in
+    `toolUseResult.file`); both are cut.
+  - The model comes from the card's reading, so a send costs nothing
+    extra.
+  - Only `<project>/<id>.jsonl` files are sessions; subagent files are
+    skipped. Session paths are remembered while the file exists.
+  - Turn lists are kept for the 20 most recently opened sessions.
+  - At startup a background thread reads every card and the 5 newest
+    chats (`sessions.warmed` in the log).
+  - `GET /sessions/{id}/messages?after=<index>` returns only turns newer
+    than the phone's newest (none when nothing changed) and echoes
+    `after`. 422 with `before`. The app uses it for its catch-up polls
+    (another_bridge_mobile 1.13.0).
+
+Timings on Ken's real sessions (same machine, before and after):
+
+| Request | Before | After |
+| --- | --- | --- |
+| First list after a restart | 14.9 s | 6.0 s, done at startup |
+| Open Gaming, first time | 4.6 s | 2.0 s, done at startup |
+| Open Gaming after it changed (each poll) | 4.6 s | new lines only, about 1 ms |
+| Model lookup on each send (Gaming) | 4.3 s | under 1 ms |
+| Open AnotherSystems, first time | 1.2 s | 0.8 s |
+
+The new reader was compared with the old one on all 31 real sessions:
+the same cards, the same 39,631 turns and the same models.
+
+TDD work (`tests/test_transcript_reader.py`,
+`tests/test_session_index_incremental.py`):
+
+- Cutting: short lines untouched; both copies of a screenshot cut; short
+  values kept; a long value with an escaped quote decodes whole; blank and
+  broken lines give nothing.
+- Reading: only new lines are fed; an unchanged file is not opened; a torn
+  line waits; a shorter, rewritten or replaced file starts over; ticket
+  33's in-place mark does not duplicate; a deleted file empties the fold.
+- Index: `after` pages (newer only, empty, capped to the newest, echoed,
+  422 with `before` or below 0); the 20-chat cap; subagent files are not
+  sessions; late and deleted sessions; the model follows new replies;
+  four concurrent readers during appends never duplicate a turn; warm-up.
+
+Edge cases:
+
+- If Claude Code ever rewrote a transcript in the middle, the tail check
+  notices and the file is read again from the top.
+- A long non-base64 value under `"data"` with an escaped quote is cut
+  wrong, fails to decode, and the untouched line is decoded instead.
+
+Acceptance criteria:
+
+- 665 tests pass.
 
 ## Optional, not scheduled
 

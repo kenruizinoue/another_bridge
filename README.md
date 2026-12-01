@@ -137,6 +137,19 @@ reply); add `--force` to go ahead anyway. Logs go to
 Mac restart you still have to log in once; nothing of yours runs before
 that.
 
+The ngrok service reads its authtoken from the macOS Keychain, so no file
+holds it. Store it once (copy the token itself from the ngrok dashboard,
+Your Authtoken, so it never shows on screen):
+
+```bash
+security add-generic-password -U -s another-bridge-ngrok-authtoken -a ngrok -w "$(pbpaste)"
+python3 -I scripts/bridge_service.py restart ngrok
+```
+
+The service runs ngrok with its own config, `~/.another_coder/ngrok_service.yml`,
+which holds no token. ngrok prefers a token in a config file over the
+Keychain one, so the default `ngrok.yml` is not read.
+
 ### 5. Wire the platform
 
 In the AnotherAgent dashboard:

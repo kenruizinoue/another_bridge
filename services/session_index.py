@@ -14,12 +14,16 @@ Two properties matter for a 1,000+ file home directory:
     transcripts without a new turn, so mtime said a session idle for two
     days was used 41 minutes ago (2026-11-04).
 
-  * **mtime-keyed cache.** Parsing a transcript for its title / cwd /
-    message count means reading the file. We cache the parsed card
-    keyed by (path, mtime, size); an unchanged file is never re-read,
-    so a pull-to-refresh on the phone re-scans directory stat()s only.
-    A live session whose file grows invalidates its own entry via the
-    changed mtime, so cards stay fresh without a TTL.
+  * **Incremental reads (ticket 35).** Transcripts only grow at the
+    end, so each file's card and turn list are kept up to date by reading
+    only the lines added since the last request
+    (``services.transcript_reader``). An unchanged file costs one stat();
+    a live session costs its new lines, not a re-read of the whole file
+    (4.5 s for a 2.6 GB session before). Base64 screenshots are cut out
+    before a line is decoded.
+
+  * **Bounded memory.** Cards are kept for every session (a few strings
+    each); turn lists only for the 20 most recently opened sessions.
 
 Nothing here writes to disk or spawns a process. Resuming a session
 (``claude --resume <id>``) is a separate, state-changing concern that
@@ -30,12 +34,20 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+from collections import OrderedDict
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Optional
 
 from config import CLAUDE_PROJECTS_DIR
+from services.transcript_reader import TrackedTranscript
+
+# Turn lists kept in memory at once (most recently opened sessions).
+TURNS_CACHE_SESSIONS = 20
+# Sessions whose turns are read at startup (the newest ones).
+WARM_CHATS = 5
 
 
 def _pid_alive(pid: int) -> bool:
@@ -148,96 +160,99 @@ def _clean_title(text: str) -> Optional[str]:
     return collapsed[:_TITLE_MAX] if collapsed else None
 
 
-def _parse_transcript(path: Path) -> Optional[SessionCard]:
-    """Full single-pass parse of one JSONL transcript into a card.
-    Returns None for an empty / unreadable / contentless file so the
-    caller can drop it rather than surface a blank card.
+def _message_content(event: dict):
+    msg = event.get("message")
+    return msg.get("content") if isinstance(msg, dict) else None
+
+
+class _CardFold:
+    """Card metadata for one transcript, built one event at a time.
 
     Title precedence: the latest ``custom-title`` (``-n`` / ``/rename``)
     > the latest ``ai-title`` Claude Code generates > a ``summary`` record
     > the first real user message > a fallback. Claude Code re-appends its
     title events on every turn, so the newest one is the current name.
 
-    ``last_activity`` is the time of the last real message (user or
+    ``last_message_at`` is the time of the last real message (user or
     assistant, not a subagent, an injected meta turn or a compaction
     summary). The file's mtime is only the fallback: open Claude Code tabs
     touch their transcripts without a new turn (2026-11-04), so mtime said
-    "41 min ago" on a session last used two days earlier."""
-    custom_title: Optional[str] = None
-    ai_title: Optional[str] = None
-    last_message_at: Optional[float] = None
-    summary: Optional[str] = None
-    first_user_text: Optional[str] = None
-    cwd: Optional[str] = None
-    created_at: Optional[str] = None
-    message_count = 0
+    "41 min ago" on a session last used two days earlier.
 
-    try:
-        with path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except (ValueError, TypeError):
-                    continue  # tolerate a torn final line from a live append
-                if not isinstance(event, dict):
-                    continue
+    ``model`` is the model of the most recent assistant turn, so a phone
+    resume continues on the session's own model."""
 
-                etype = event.get("type")
-                if created_at is None and event.get("timestamp"):
-                    created_at = event.get("timestamp")
-                if cwd is None and event.get("cwd"):
-                    cwd = event.get("cwd")
+    def __init__(self) -> None:
+        self.reset()
 
-                if etype == "custom-title":
-                    custom_title = _clean_title(str(event.get("customTitle") or "")) or custom_title
-                elif etype == "ai-title":
-                    ai_title = _clean_title(str(event.get("aiTitle") or event.get("title") or "")) or ai_title
-                elif etype == "summary" and not summary:
-                    summary = event.get("summary")
-                elif etype == "user":
-                    # Sidechain (subagent), isMeta (injected image/caveat),
-                    # and isCompactSummary (auto-compaction block) are not
-                    # human turns — excluded from the count and the title.
-                    if event.get("isSidechain") or event.get("isMeta") or event.get("isCompactSummary"):
-                        continue
-                    last_message_at = _event_time(event) or last_message_at
-                    message_count += 1
-                    if first_user_text is None:
-                        raw = _first_text(event.get("message", {}).get("content"))
-                        if raw:
-                            first_user_text = raw
-                elif etype == "assistant":
-                    if not event.get("isSidechain"):
-                        last_message_at = _event_time(event) or last_message_at
-                        message_count += 1
-    except OSError:
-        return None
+    def reset(self) -> None:
+        self.custom_title: Optional[str] = None
+        self.ai_title: Optional[str] = None
+        self.last_message_at: Optional[float] = None
+        self.summary: Optional[str] = None
+        self.first_user_text: Optional[str] = None
+        self.cwd: Optional[str] = None
+        self.created_at: Optional[str] = None
+        self.message_count = 0
+        self.model: Optional[str] = None
 
-    title = (
-        custom_title
-        or ai_title
-        or (summary and _clean_title(summary))
-        or (first_user_text and _clean_title(first_user_text))
-        or "(untitled session)"
-    )
-    if message_count == 0 and title == "(untitled session)":
-        return None  # metadata-only stub (e.g. a session that never got a turn)
+    def feed(self, event: dict) -> None:
+        etype = event.get("type")
+        if self.created_at is None and event.get("timestamp"):
+            self.created_at = event.get("timestamp")
+        if self.cwd is None and event.get("cwd"):
+            self.cwd = event.get("cwd")
 
-    project = Path(cwd).name if cwd else path.parent.name
-    stat = path.stat()
-    return SessionCard(
-        session_id=path.stem,
-        title=title,
-        cwd=cwd,
-        project=project or path.parent.name,
-        message_count=message_count,
-        created_at=created_at,
-        last_activity=last_message_at if last_message_at is not None else stat.st_mtime,
-        size_bytes=stat.st_size,
-    )
+        if etype == "custom-title":
+            self.custom_title = _clean_title(str(event.get("customTitle") or "")) or self.custom_title
+        elif etype == "ai-title":
+            self.ai_title = (
+                _clean_title(str(event.get("aiTitle") or event.get("title") or "")) or self.ai_title
+            )
+        elif etype == "summary" and not self.summary:
+            self.summary = event.get("summary")
+        elif etype == "user":
+            # Sidechain (subagent), isMeta (injected image/caveat), and
+            # isCompactSummary (auto-compaction block) are not human turns:
+            # excluded from the count and the title.
+            if event.get("isSidechain") or event.get("isMeta") or event.get("isCompactSummary"):
+                return
+            self.last_message_at = _event_time(event) or self.last_message_at
+            self.message_count += 1
+            if self.first_user_text is None:
+                raw = _first_text(_message_content(event))
+                if raw:
+                    self.first_user_text = raw
+        elif etype == "assistant" and not event.get("isSidechain"):
+            self.last_message_at = _event_time(event) or self.last_message_at
+            self.message_count += 1
+            msg = event.get("message")
+            if isinstance(msg, dict) and msg.get("model"):
+                self.model = msg["model"]
+
+    def card(self, path: Path, stat: os.stat_result) -> Optional[SessionCard]:
+        """The card, or None for a contentless file (a session that never
+        got a turn), so the list drops it rather than show a blank card."""
+        title = (
+            self.custom_title
+            or self.ai_title
+            or (self.summary and _clean_title(self.summary))
+            or (self.first_user_text and _clean_title(self.first_user_text))
+            or "(untitled session)"
+        )
+        if self.message_count == 0 and title == "(untitled session)":
+            return None
+        project = Path(self.cwd).name if self.cwd else path.parent.name
+        return SessionCard(
+            session_id=path.stem,
+            title=title,
+            cwd=self.cwd,
+            project=project or path.parent.name,
+            message_count=self.message_count,
+            created_at=self.created_at,
+            last_activity=self.last_message_at if self.last_message_at is not None else stat.st_mtime,
+            size_bytes=stat.st_size,
+        )
 
 
 @dataclass(frozen=True)
@@ -375,123 +390,138 @@ def _assistant_blocks(content) -> tuple[Optional[str], list[ToolRef]]:
     return _unwrap_voice_json("\n".join(texts) if texts else None), tools
 
 
-def _parse_turns(path: Path) -> list[Turn]:
-    """Full single-pass parse of a transcript into the renderable turn
-    list (oldest → newest). Skips sidechains, tool-result echoes,
-    command stubs, and thinking-only steps. Cached by the caller."""
-    turns: list[Turn] = []
-    idx = 0
-    try:
-        with path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except (ValueError, TypeError):
-                    continue
-                # Skip non-human turns:
-                #  - isSidechain: subagent transcripts
-                #  - isMeta: harness-injected image descriptors / caveats
-                #  - isCompactSummary: Claude Code's auto-compaction block
-                #    ("This session is being continued … Summary: …"),
-                #    which is internal context, not a message you sent.
-                if (
-                    not isinstance(event, dict)
-                    or event.get("isSidechain")
-                    or event.get("isMeta")
-                    or event.get("isCompactSummary")
-                ):
-                    continue
+class _TurnsFold:
+    """The renderable turn list (oldest to newest), one event at a time.
+    Skips sidechains, tool-result echoes, command stubs, and thinking-only
+    steps."""
 
-                etype = event.get("type")
-                if etype not in ("user", "assistant"):
-                    continue
-                content = event.get("message", {}).get("content")
-                ts = event.get("timestamp")
-                uuid = event.get("uuid")
+    def __init__(self) -> None:
+        self.reset()
 
-                if etype == "user":
-                    text = _first_text(content)  # None for tool_result echoes
-                    if not text or text.startswith(_SKIP_TEXT_PREFIXES):
-                        continue
-                    turns.append(Turn(idx, uuid, "user", text, 0, [], ts))
-                    idx += 1
-                else:  # assistant
-                    text, tools = _assistant_blocks(content)
-                    if text:
-                        turns.append(Turn(idx, uuid, "assistant", text, len(tools), tools, ts))
-                        idx += 1
-                    elif tools:
-                        turns.append(Turn(idx, uuid, "tool", None, len(tools), tools, ts))
-                        idx += 1
-                    # else: thinking-only step → nothing to render
-    except OSError:
-        return []
-    return turns
+    def reset(self) -> None:
+        self.turns: list[Turn] = []
 
+    def feed(self, event: dict) -> None:
+        # Skip non-human turns:
+        #  - isSidechain: subagent transcripts
+        #  - isMeta: harness-injected image descriptors / caveats
+        #  - isCompactSummary: Claude Code's auto-compaction block
+        #    ("This session is being continued ... Summary: ..."),
+        #    which is internal context, not a message you sent.
+        if event.get("isSidechain") or event.get("isMeta") or event.get("isCompactSummary"):
+            return
+        etype = event.get("type")
+        if etype not in ("user", "assistant"):
+            return
+        content = _message_content(event)
+        ts = event.get("timestamp")
+        uuid = event.get("uuid")
+        idx = len(self.turns)
 
-def _scan_latest_model(path: Path) -> Optional[str]:
-    """The model of the most-recent assistant turn (``message.model``).
-    Lets a mobile resume continue on the session's own model instead of
-    forcing the bridge default. Returns None if no assistant turn records
-    a model (older transcripts / never answered)."""
-    model: Optional[str] = None
-    try:
-        with path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except (ValueError, TypeError):
-                    continue
-                if event.get("type") == "assistant" and not event.get("isSidechain"):
-                    msg = event.get("message")
-                    if isinstance(msg, dict) and msg.get("model"):
-                        model = msg["model"]
-    except OSError:
-        return None
-    return model
+        if etype == "user":
+            text = _first_text(content)  # None for tool_result echoes
+            if not text or text.startswith(_SKIP_TEXT_PREFIXES):
+                return
+            self.turns.append(Turn(idx, uuid, "user", text, 0, [], ts))
+            return
+        text, tools = _assistant_blocks(content)
+        if text:
+            self.turns.append(Turn(idx, uuid, "assistant", text, len(tools), tools, ts))
+        elif tools:
+            self.turns.append(Turn(idx, uuid, "tool", None, len(tools), tools, ts))
+        # else: thinking-only step, nothing to render
 
 
 class SessionIndex:
-    """mtime-cached view over the transcript tree. One instance is a
-    module singleton; it holds parsed cards keyed by path and only
-    re-parses a file whose (mtime, size) changed since last seen."""
+    """Incrementally updated view over the transcript tree. One instance is
+    a module singleton. Each transcript has a card fold (kept for every
+    session) and, once opened, a turn fold (kept for the most recent
+    ``turns_cache_sessions``); both read only the lines added since their
+    last refresh."""
 
-    def __init__(self, projects_dir: Path = CLAUDE_PROJECTS_DIR) -> None:
+    def __init__(
+        self,
+        projects_dir: Path = CLAUDE_PROJECTS_DIR,
+        turns_cache_sessions: int = TURNS_CACHE_SESSIONS,
+    ) -> None:
         self._projects_dir = projects_dir
-        # path -> (mtime, size, card). card is None for files that
-        # parsed to nothing, so we don't retry them every scan.
-        self._cache: dict[str, tuple[float, int, Optional[SessionCard]]] = {}
-        # path -> (mtime, size, turns). Separate from _cache because
-        # parsing the full turn list is heavier than card metadata, and
-        # we only pay it when a conversation is actually opened.
-        self._turns_cache: dict[str, tuple[float, int, list[Turn]]] = {}
-        # path -> (mtime, size, model). Latest assistant model, cached so
-        # a resume doesn't re-scan a large transcript every send.
-        self._model_cache: dict[str, tuple[float, int, Optional[str]]] = {}
+        self._turns_max = max(1, turns_cache_sessions)
+        # Guards the three tables below. Each TrackedTranscript has its own
+        # lock for reading its file.
+        self._lock = threading.Lock()
+        # session id -> transcript path, refreshed on every tree scan.
+        self._paths: dict[str, Path] = {}
+        # str(path) -> card fold, for every session in the tree.
+        self._cards: dict[str, TrackedTranscript[_CardFold]] = {}
+        # str(path) -> turn fold, most recently opened last.
+        self._turns_cache: OrderedDict[str, TrackedTranscript[_TurnsFold]] = OrderedDict()
 
-    def _iter_transcripts(self) -> Iterable[Path]:
+    def _iter_transcripts(self) -> list[Path]:
+        """Every session transcript, ``<projects>/<encoded-cwd>/<id>.jsonl``.
+        Subagent transcripts live one level deeper
+        (``<id>/subagents/agent-*.jsonl``, 311 of 342 files on 2026-11-29);
+        they are not sessions, so they are not listed or read."""
         if not self._projects_dir.exists():
             return []
-        return self._projects_dir.glob("**/*.jsonl")
+        paths = list(self._projects_dir.glob("*/*.jsonl"))
+        with self._lock:
+            self._paths = {p.stem: p for p in paths}
+        return paths
+
+    def _path_for(self, session_id: str) -> Optional[Path]:
+        """The session's file: the remembered path while it still exists,
+        else a fresh scan (a session created, moved or deleted since)."""
+        with self._lock:
+            path = self._paths.get(session_id)
+        if path is not None and path.exists():
+            return path
+        for path in self._iter_transcripts():
+            if path.stem == session_id:
+                return path
+        return None
+
+    def _card_fold(self, path: Path) -> TrackedTranscript[_CardFold]:
+        key = str(path)
+        with self._lock:
+            tracked = self._cards.get(key)
+            if tracked is None:
+                tracked = self._cards[key] = TrackedTranscript(_CardFold())
+            return tracked
+
+    def _turns_fold(self, path: Path) -> TrackedTranscript[_TurnsFold]:
+        key = str(path)
+        with self._lock:
+            tracked = self._turns_cache.pop(key, None)
+            if tracked is None:
+                tracked = TrackedTranscript(_TurnsFold())
+            self._turns_cache[key] = tracked
+            while len(self._turns_cache) > self._turns_max:
+                self._turns_cache.popitem(last=False)
+            return tracked
 
     def _card_for(self, path: Path) -> Optional[SessionCard]:
-        try:
-            stat = path.stat()
-        except OSError:
-            return None
-        key = str(path)
-        cached = self._cache.get(key)
-        if cached and cached[0] == stat.st_mtime and cached[1] == stat.st_size:
-            return cached[2]
-        card = _parse_transcript(path)
-        self._cache[key] = (stat.st_mtime, stat.st_size, card)
-        return card
+        tracked = self._card_fold(path)
+        with tracked.lock:
+            stat = tracked.refresh(path)
+            return tracked.fold.card(path, stat) if stat is not None else None
+
+    def _forget_missing(self, paths: list[Path]) -> None:
+        """Drop folds of files no longer in the tree (deleted sessions)."""
+        present = {str(p) for p in paths}
+        with self._lock:
+            for key in [k for k in self._cards if k not in present]:
+                del self._cards[key]
+            for key in [k for k in self._turns_cache if k not in present]:
+                del self._turns_cache[key]
+
+    def warm(self, chats: int = WARM_CHATS) -> None:
+        """Read every card and the turns of the ``chats`` most recently
+        active sessions, so the phone's first list and chat after a restart
+        don't wait (15 s for the list of 6.4 GB of transcripts before
+        ticket 35, 6 s after). Runs on a background thread at startup."""
+        cards, _ = self.list_cards(limit=chats)
+        for card in cards:
+            self.get_messages(card["session_id"], limit=1)
 
     def list_cards(
         self,
@@ -508,8 +538,10 @@ class SessionIndex:
         already-sorted set so the mobile list can scroll without
         re-fetching everything. ``total`` is the filtered count (before
         pagination) so the client can render "showing N of M"."""
+        paths = self._iter_transcripts()
+        self._forget_missing(paths)
         cards: list[SessionCard] = []
-        for path in self._iter_transcripts():
+        for path in paths:
             card = self._card_for(path)
             if card is not None:
                 cards.append(card)
@@ -534,20 +566,12 @@ class SessionIndex:
         return [asdict(c) for c in page], total
 
     def get_card(self, session_id: str) -> Optional[dict]:
-        """Single card by session id. Scans the tree for the matching
-        filename rather than trusting a cached path, so a session moved
-        / created since the last list call still resolves."""
-        for path in self._iter_transcripts():
-            if path.stem == session_id:
-                card = self._card_for(path)
-                return asdict(card) if card else None
-        return None
-
-    def _path_for(self, session_id: str) -> Optional[Path]:
-        for path in self._iter_transcripts():
-            if path.stem == session_id:
-                return path
-        return None
+        """Single card by session id, None when no file matches."""
+        path = self._path_for(session_id)
+        if path is None:
+            return None
+        card = self._card_for(path)
+        return asdict(card) if card else None
 
     def transcript_path(self, session_id: str) -> Optional[Path]:
         """The session's ``.jsonl`` file, or None when no file matches."""
@@ -555,40 +579,22 @@ class SessionIndex:
 
     def latest_model(self, session_id: str) -> Optional[str]:
         """The model the session most recently ran on, or None if unknown.
-        mtime-cached so a resume on a huge transcript doesn't re-scan."""
+        Read from the card fold, so a resume costs only the new lines."""
         path = self._path_for(session_id)
         if path is None:
             return None
-        try:
-            stat = path.stat()
-        except OSError:
-            return None
-        key = str(path)
-        cached = self._model_cache.get(key)
-        if cached and cached[0] == stat.st_mtime and cached[1] == stat.st_size:
-            return cached[2]
-        model = _scan_latest_model(path)
-        self._model_cache[key] = (stat.st_mtime, stat.st_size, model)
-        return model
-
-    def _turns_for(self, path: Path) -> list[Turn]:
-        try:
-            stat = path.stat()
-        except OSError:
-            return []
-        key = str(path)
-        cached = self._turns_cache.get(key)
-        if cached and cached[0] == stat.st_mtime and cached[1] == stat.st_size:
-            return cached[2]
-        turns = _parse_turns(path)
-        self._turns_cache[key] = (stat.st_mtime, stat.st_size, turns)
-        return turns
+        tracked = self._card_fold(path)
+        with tracked.lock:
+            if tracked.refresh(path) is None:
+                return None
+            return tracked.fold.model
 
     def get_messages(
         self,
         session_id: str,
         *,
         before: Optional[int] = None,
+        after: Optional[int] = None,
         limit: int = 50,
     ) -> Optional[dict]:
         """One page of a conversation, NEWEST-FIRST, for an inverted
@@ -599,6 +605,11 @@ class SessionIndex:
         walk toward the top. ``before`` is an exclusive upper bound on
         turn index, so a page is turns ``[start, before)`` reversed.
 
+        Catching up (ticket 35): ``after`` is an exclusive lower bound, so
+        the page holds only turns newer than the phone's newest, capped at
+        ``limit`` (the newest kept). Turns never change once written, so
+        the phone merges them by index. The response echoes ``after``.
+
           {"messages": [...newest-first...],
            "total": N, "has_more": bool, "next_before": int|null}
         """
@@ -606,19 +617,29 @@ class SessionIndex:
         if path is None:
             return None
 
-        turns = self._turns_for(path)
-        total = len(turns)
         limit = max(1, min(limit, 200))
-        end = total if before is None else max(0, min(before, total))
-        start = max(0, end - limit)
-        page = turns[start:end]
+        tracked = self._turns_fold(path)
+        with tracked.lock:
+            tracked.refresh(path)
+            turns = tracked.fold.turns
+            total = len(turns)
+            if after is not None:
+                end = total
+                start = min(total, max(0, after + 1, total - limit))
+            else:
+                end = total if before is None else max(0, min(before, total))
+                start = max(0, end - limit)
+            page = turns[start:end]
 
-        return {
+        result = {
             "messages": [asdict(t) for t in reversed(page)],
             "total": total,
             "has_more": start > 0,
             "next_before": start if start > 0 else None,
         }
+        if after is not None:
+            result["after"] = after
+        return result
 
 
 session_index = SessionIndex()

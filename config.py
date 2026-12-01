@@ -130,6 +130,14 @@ class Settings(BaseSettings):
     # dev` running in the background; the process never exited, so the
     # session and its 2 queued messages waited for 40 minutes (ticket 27).
     another_bridge_linger_seconds: int = Field(default=120, ge=5)
+    # How long a phone turn's background work (agents, background commands)
+    # may keep running after its last reply. `claude -p` stops background
+    # tasks 10 minutes after its last turn by default
+    # (CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS, checked in Claude Code 2.1.330);
+    # on 2026-11-23 that cut a reel builder agent a phone turn had started.
+    # Phone turns get this limit instead, and the bridge ends a turn still
+    # alive this long after its last reply (ticket 34).
+    another_bridge_background_wait_seconds: int = Field(default=3 * 60 * 60, ge=60)
     # Where a session deleted from the phone goes (ticket 28): it is moved
     # here, not erased, so a mistake can be undone by moving it back.
     # Empty means ~/.another_coder/trash/sessions.
@@ -280,6 +288,7 @@ ANOTHER_BRIDGE_TERMINAL_APP: str = settings.another_bridge_terminal_app.strip().
 ANOTHER_BRIDGE_OPEN_SKIP_PERMISSIONS: bool = settings.another_bridge_open_skip_permissions
 ANOTHER_BRIDGE_OPEN_WAIT_SECONDS: int = settings.another_bridge_open_wait_seconds
 ANOTHER_BRIDGE_LINGER_SECONDS: int = settings.another_bridge_linger_seconds
+ANOTHER_BRIDGE_BACKGROUND_WAIT_SECONDS: int = settings.another_bridge_background_wait_seconds
 ANOTHER_BRIDGE_TRASH_DIR: Path = (
     Path(settings.another_bridge_trash_dir).expanduser()
     if settings.another_bridge_trash_dir

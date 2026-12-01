@@ -146,10 +146,19 @@ def test_server_runs_uvicorn_on_localhost_through_the_login_shell(tmp_path: Path
 
 
 def test_ngrok_plist_points_the_fixed_url_at_the_bridge(tmp_path: Path) -> None:
-    p = svc.ngrok_plist("/opt/homebrew/bin/ngrok", URL, tmp_path / "ngrok.log", tmp_path)
+    p = svc.ngrok_plist("/opt/homebrew/bin/ngrok", URL, tmp_path / "ngrok.log", tmp_path, tmp_path / "ngrok_service.yml")
     assert p["Label"] == NGROK_LABEL
-    assert p["ProgramArguments"][:4] == ["/opt/homebrew/bin/ngrok", "http", f"--url={URL}", "8000"]
+    shell, flag, command = p["ProgramArguments"]
+    assert (shell, flag) == ("/bin/zsh", "-c")
+    assert f"exec /opt/homebrew/bin/ngrok http --config={tmp_path / 'ngrok_service.yml'} --url={URL} 8000 " in command
     assert p["KeepAlive"] is True
+
+
+def test_ngrok_takes_its_token_from_the_keychain(tmp_path: Path) -> None:
+    command = svc.ngrok_plist("/opt/homebrew/bin/ngrok", URL, tmp_path / "ngrok.log", tmp_path, tmp_path / "ngrok_service.yml")["ProgramArguments"][2]
+    assert "/usr/bin/security find-generic-password -s another-bridge-ngrok-authtoken -a ngrok -w" in command
+    assert 'export NGROK_AUTHTOKEN="$t"; unset t; exec ' in command
+    assert "--authtoken" not in command  # never on the command line
 
 
 # ---------------------------------------------------------------------- on
@@ -158,7 +167,8 @@ def test_ngrok_plist_points_the_fixed_url_at_the_bridge(tmp_path: Path) -> None:
 def test_on_installs_and_starts_both(env, machine, lines) -> None:
     assert svc.main(["on"], env) == 0
     assert _plist(env, svc.SERVER)["Label"] == SERVER_LABEL
-    assert f"--url={URL}" in _plist(env, svc.NGROK)["ProgramArguments"]
+    assert f"--url={URL}" in _plist(env, svc.NGROK)["ProgramArguments"][2]
+    assert (env.log_dir / svc.NGROK_CONFIG).read_text() == 'version: "3"\n'  # no token on disk
     assert [c[2:] for c in machine.launchctl("bootstrap")] == [
         ["gui/501", str(env.plist_path(svc.SERVER))],
         ["gui/501", str(env.plist_path(svc.NGROK))],

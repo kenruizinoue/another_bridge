@@ -47,6 +47,10 @@ LABELS = {
 LOG_FILES = {SERVER: "bridge.log", NGROK: "ngrok.log"}
 PORT = 8000
 URL_KEY = "ANOTHER_BRIDGE_NGROK_URL"
+# Keychain item holding the ngrok authtoken (see README, Keep it running).
+KEYCHAIN_SERVICE = "another-bridge-ngrok-authtoken"
+KEYCHAIN_ACCOUNT = "ngrok"
+NGROK_CONFIG = "ngrok_service.yml"  # in the log folder, holds no token
 SCRIPT = "python3 -I scripts/bridge_service.py"
 
 
@@ -130,12 +134,23 @@ def server_plist(repo: Path, log: Path) -> dict:
     }
 
 
-def ngrok_plist(ngrok_bin: str, url: str, log: Path, home: Path) -> dict:
+def ngrok_plist(ngrok_bin: str, url: str, log: Path, home: Path, config: Path) -> dict:
+    """ngrok gets its authtoken from the macOS Keychain at start, through
+    ``NGROK_AUTHTOKEN``, so no file on disk holds it. ``config`` is the
+    service's own ngrok config with no token in it: ngrok prefers a token
+    in its config file over the variable, so the default ngrok.yml (which
+    may hold another account's token) is not read."""
+    ngrok = shlex.join([
+        ngrok_bin, "http", f"--config={config}", f"--url={url}", str(PORT), "--log=stdout", "--log-level=info",
+    ])
+    command = (
+        f"t=$(/usr/bin/security find-generic-password -s {KEYCHAIN_SERVICE} -a {KEYCHAIN_ACCOUNT} -w 2>/dev/null)"
+        ' && export NGROK_AUTHTOKEN="$t"; unset t; '
+        f"exec {ngrok}"
+    )
     return {
         "Label": LABELS[NGROK],
-        "ProgramArguments": [
-            ngrok_bin, "http", f"--url={url}", str(PORT), "--log=stdout", "--log-level=info",
-        ],
+        "ProgramArguments": ["/bin/zsh", "-c", command],
         "WorkingDirectory": str(home),
         "RunAtLoad": True,
         "KeepAlive": True,
@@ -289,7 +304,11 @@ def cmd_on(env: Env, names: Sequence[str], force: bool) -> int:
                 if pid != managed_pid and "ngrok" in command and f"--url={url}" in command:
                     env.out(f"Stopping the ngrok started by hand (pid {pid}).")
                     stop_pid(env, pid, port_bound=False)
-            plist = ngrok_plist(ngrok_bin, url, env.log_dir / LOG_FILES[NGROK], env.home)
+            config = env.log_dir / NGROK_CONFIG
+            if not config.exists():
+                config.write_text('version: "3"\n')
+                config.chmod(0o600)
+            plist = ngrok_plist(ngrok_bin, url, env.log_dir / LOG_FILES[NGROK], env.home, config)
         install(env, name, plist)
         env.out(f"{name}: on. Starts at login and again if it stops. Log: {env.log_dir / LOG_FILES[name]}")
     return 0

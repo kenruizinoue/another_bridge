@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import time
 import uuid
 from pathlib import Path
@@ -228,7 +229,7 @@ class TestPhoneTurnNote:
         for call in spawned:
             assert _flag(call["args"], "--append-system-prompt") == sessions_router.PHONE_TURN_NOTE
 
-    def test_blocking_and_voice_turns_carry_the_note(self, client, monkeypatch) -> None:
+    def test_blocking_and_voice_turns_carry_the_short_note(self, client, monkeypatch) -> None:
         calls = []
 
         def fake_run_blocking(args, cwd, timeout_seconds, job_id):
@@ -241,11 +242,24 @@ class TestPhoneTurnNote:
         client.post("/sessions/sess-1/resume", json={"message": "voice", "voice": True})
         assert len(calls) == 2
         for args in calls:
-            assert _flag(args, "--append-system-prompt") == sessions_router.PHONE_TURN_NOTE
+            assert _flag(args, "--append-system-prompt") == sessions_router.SHORT_TURN_NOTE
 
-    def test_the_note_says_to_run_long_work_in_the_foreground(self) -> None:
+    def test_the_note_says_background_work_may_run_for_hours(self) -> None:
         note = sessions_router.PHONE_TURN_NOTE
-        assert "run_in_background" in note and "foreground" in note and "10 minutes" in note
+        assert "Agent tool" in note and "run_in_background" in note and "up to 3 hours" in note
+        assert "10 minutes" not in note
+        short = sessions_router.SHORT_TURN_NOTE
+        assert "5 minutes" in short and "don't start background agents" in short
+
+    def test_streamed_turns_get_the_longer_background_limit(self, client, spawned) -> None:
+        with client.stream("POST", "/sessions/new/stream", json={"message": "hi"}) as r:
+            _events("".join(r.iter_text()))
+        with client.stream("POST", "/sessions/sess-1/resume/stream", json={"message": "make the reel"}) as r:
+            _events("".join(r.iter_text()))
+        assert len(spawned) == 2
+        for call in spawned:
+            assert call["env"]["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] == str(3 * 60 * 60 * 1000)
+            assert call["env"]["PATH"] == os.environ["PATH"]  # the bridge's own environment, plus the limit
 
 
 # ── Open on Mac ───────────────────────────────────────────────────────

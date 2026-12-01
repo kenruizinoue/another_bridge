@@ -1,4 +1,6 @@
 import logging
+import threading
+import time
 from contextlib import asynccontextmanager
 
 # Load .env into os.environ at import time. pydantic-settings already
@@ -26,6 +28,7 @@ from services.guard import GuardMiddleware
 from services.claude_runner import probe_claude_binary
 from services.rate_limiter import limiter
 from services.reaper import build_default_reaper
+from services.session_index import session_index
 
 logging.basicConfig(format="%(message)s", level=logging.INFO)
 log = structlog.get_logger()
@@ -40,6 +43,16 @@ log = structlog.get_logger()
 # background thread on every test collection. The TestClient(app)
 # fixture used in production-style tests would still trigger startup;
 # none of our tests bind to ``main.app`` for that reason.
+def _warm_sessions() -> None:
+    started = time.monotonic()
+    try:
+        session_index.warm()
+    except Exception as err:  # a failed warm-up only costs the first request time
+        log.warning("sessions.warm_failed", error=str(err))
+        return
+    log.info("sessions.warmed", seconds=round(time.monotonic() - started, 1))
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     # Unsafe keys or a bad file root stop the boot here, before the
@@ -66,6 +79,9 @@ async def lifespan(_app: FastAPI):
     _app.state.claude_probe = {"ok": ok, "detail": detail}
     reaper = build_default_reaper()
     reaper.start()
+    # Read every session card (and the newest chats) now, so the phone's
+    # first list and chat after a restart don't wait on it (ticket 35).
+    threading.Thread(target=_warm_sessions, name="session-warm", daemon=True).start()
     try:
         yield
     finally:

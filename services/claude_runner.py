@@ -343,12 +343,14 @@ def streaming_subprocess_open(
     args: list[str],
     cwd: str,
     job_id: str,
+    env: dict[str, str] | None = None,
 ) -> Iterator[subprocess.Popen]:
     """Like streaming_subprocess_stdin, but writes nothing and leaves stdin
     OPEN: the caller writes stream-json lines itself (the first message,
     then messages sent mid-turn, or an interrupt) through
     ``services.turn_input`` and closes stdin when the turn's ``result``
-    arrives, which lets claude exit (ticket 26)."""
+    arrives, which lets claude exit (ticket 26). ``env`` replaces the
+    bridge's environment for claude (None keeps it)."""
     proc = subprocess.Popen(
         args,
         stdin=subprocess.PIPE,
@@ -357,6 +359,7 @@ def streaming_subprocess_open(
         text=True,
         bufsize=1,
         cwd=cwd,
+        env=env,
         start_new_session=True,
     )
     job_manager.attach_process(job_id, proc)
@@ -397,6 +400,29 @@ def descendant_groups(pid: int, ps_output: str | None = None) -> list[int]:
             groups.append(g)
         stack.extend(children.get(p, []))
     return groups
+
+
+def groups_listening(groups: list[int], run=None) -> bool:
+    """True when a process in ``groups`` listens on a TCP port: a server
+    (``shopify theme dev``, a preview), as opposed to a job that ends by
+    itself (a render, a build). When lsof can't answer this says True, so
+    the caller falls back to ending what was left (ticket 34). ``run`` is
+    for tests."""
+    if not groups:
+        return False
+    run = run or subprocess.run
+    try:
+        r = run(
+            ["lsof", "-nP", "-a", "-g", ",".join(str(g) for g in groups), "-iTCP", "-sTCP:LISTEN", "-t"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    if r.returncode not in (0, 1):  # 1 = nothing matched
+        return True
+    return bool(r.stdout.split())
 
 
 def end_groups(groups: list[int]) -> None:

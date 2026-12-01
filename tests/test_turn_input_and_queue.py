@@ -30,6 +30,11 @@ def _echo(text: str) -> str:
 
 
 RESULT = json.dumps({"type": "result", "subtype": "success", "result": "ok"})
+# What claude prints for a background agent (Claude Code 2.1.330, ticket 34).
+TASK_STARTED = json.dumps(
+    {"type": "system", "subtype": "task_started", "task_id": "a1", "task_type": "local_agent", "is_backgrounded": True}
+)
+TASK_DONE = json.dumps({"type": "system", "subtype": "task_notification", "task_id": "a1", "status": "completed"})
 
 
 @pytest.fixture(autouse=True)
@@ -268,11 +273,48 @@ class TestLingering:
         inp.saw_line(False, now=262.0)  # a background notice started a new turn
         assert not inp.lingering(60, now=900.0)
 
-    def _alive_procs(self, monkeypatch, procs: list, cancelled: list) -> None:
+    def test_a_running_agent_is_never_lingering(self) -> None:
+        inp = TurnInput(fake_turns.FakeStdin())
+        inp.saw_task(json.loads(TASK_STARTED))
+        inp.saw_line(True, now=200.0)
+        assert inp.agents_running() == 1
+        assert not inp.lingering(60, now=5000.0)
+        inp.saw_task(json.loads(TASK_DONE))
+        assert inp.agents_running() == 0
+        assert inp.lingering(60, now=5000.0)
+
+    def test_a_background_shell_is_not_an_agent(self) -> None:
+        inp = TurnInput(fake_turns.FakeStdin())
+        inp.saw_task({"type": "system", "subtype": "task_started", "task_id": "b1", "task_type": "local_bash"})
+        inp.saw_line(True, now=200.0)
+        assert inp.agents_running() == 0
+        assert inp.lingering(60, now=300.0)  # the router checks what the shell is
+
+    def test_a_task_updated_to_done_ends_it(self) -> None:
+        inp = TurnInput(fake_turns.FakeStdin())
+        inp.saw_task(json.loads(TASK_STARTED))
+        inp.saw_task({"type": "system", "subtype": "task_updated", "task_id": "a1", "patch": {"description": "x"}})
+        assert inp.agents_running() == 1
+        inp.saw_task({"type": "system", "subtype": "task_updated", "task_id": "a1", "patch": {"status": "killed"}})
+        assert inp.agents_running() == 0
+
+    def test_overdue_counts_from_the_last_reply(self) -> None:
+        inp = TurnInput(fake_turns.FakeStdin())
+        assert not inp.overdue(100, now=10_000.0)  # no reply yet: never overdue
+        inp.saw_line(True, now=200.0)
+        inp.saw_line(False, now=250.0)  # still printing (an agent's progress)
+        assert not inp.overdue(100, now=299.0)
+        assert inp.overdue(100, now=300.0)
+        inp.saw_line(True, now=400.0)  # a follow-up reply starts the count again
+        assert not inp.overdue(100, now=450.0)
+
+    def _alive_procs(self, monkeypatch, procs: list, cancelled: list, pid: int | None = None) -> None:
         class AliveProc(fake_turns.ControlledProc):
             def __init__(self) -> None:
                 super().__init__()
                 self.killed = False
+                if pid is not None:
+                    self.pid = pid
 
             def poll(self):
                 return 0 if self.killed else None
@@ -280,7 +322,7 @@ class TestLingering:
         import contextlib
 
         @contextlib.contextmanager
-        def fake_open(args, cwd, job_id):
+        def fake_open(args, cwd, job_id, env=None):
             proc = AliveProc()
             procs.append(proc)
             yield proc
@@ -306,7 +348,7 @@ class TestLingering:
         procs[0].emit(RESULT)  # replied, but a dev server keeps it alive
         assert _wait(lambda: cancelled, timeout=3)
         assert _wait(lambda: len(procs) == 2)  # the queue moved on
-        assert procs[1].stdin.texts() == ["next one"]
+        assert _wait(lambda: procs[1].stdin.texts() == ["next one"])
         procs[1].killed = True
         procs[1].end()
 
@@ -335,9 +377,97 @@ class TestLingering:
         assert r["stopped"] is True and len(cancelled) == 1
         assert _wait(lambda: not _status(client)["running"])
 
+    def test_a_quiet_background_agent_keeps_the_turn(self, client, monkeypatch) -> None:  # noqa: F811
+        procs: list = []
+        cancelled: list = []
+        self._alive_procs(monkeypatch, procs, cancelled)
+        monkeypatch.setattr(sessions_router, "ANOTHER_BRIDGE_LINGER_SECONDS", 0.2)
+        monkeypatch.setattr(sessions_router, "LINGER_POLL_SECONDS", 0.02)
+        client.post("/sessions/sess-1/resume/queue", json={"message": "make the reel"})
+        assert _wait(lambda: procs and procs[0].stdin.lines)
+        procs[0].emit(TASK_STARTED)  # the reel builder agent
+        procs[0].emit(RESULT)  # "the builder is working, I'll report"
+        time.sleep(0.6)  # quiet for 3 linger periods
+        assert cancelled == []
+        procs[0].emit(TASK_DONE)
+        procs[0].emit(RESULT)  # the follow-up reply
+        assert _wait(lambda: cancelled, timeout=3)  # nothing left: ended as before
+
+    def _background(self, monkeypatch, *, listening: bool) -> list:
+        """The turn's process has a pid and left one background group."""
+        monkeypatch.setattr(sessions_router, "ANOTHER_BRIDGE_LINGER_SECONDS", 0.2)
+        monkeypatch.setattr(sessions_router, "LINGER_POLL_SECONDS", 0.02)
+        monkeypatch.setattr(sessions_router, "BACKGROUND_POLL_SECONDS", 0.02)
+        ended: list = []
+        monkeypatch.setattr(sessions_router.claude_runner, "descendant_groups", lambda pid: [4242])
+        monkeypatch.setattr(sessions_router.claude_runner, "groups_listening", lambda groups: listening)
+        monkeypatch.setattr(sessions_router.claude_runner, "end_groups", lambda groups: ended.append(groups))
+        return ended
+
+    def test_a_background_command_that_is_not_a_server_keeps_the_turn(self, client, monkeypatch) -> None:  # noqa: F811
+        procs: list = []
+        cancelled: list = []
+        self._alive_procs(monkeypatch, procs, cancelled, pid=4000)
+        ended = self._background(monkeypatch, listening=False)
+        client.post("/sessions/sess-1/resume/queue", json={"message": "render it"})
+        assert _wait(lambda: procs and procs[0].stdin.lines)
+        procs[0].emit(RESULT)  # a render runs in the background
+        time.sleep(0.6)
+        assert cancelled == [] and ended == []
+        procs[0].killed = True
+        procs[0].end()
+
+    def test_a_server_left_in_the_background_is_still_ended(self, client, monkeypatch) -> None:  # noqa: F811
+        procs: list = []
+        cancelled: list = []
+        self._alive_procs(monkeypatch, procs, cancelled, pid=4000)
+        ended = self._background(monkeypatch, listening=True)
+        client.post("/sessions/sess-1/resume/queue", json={"message": "run the preview"})
+        assert _wait(lambda: procs and procs[0].stdin.lines)
+        procs[0].emit(RESULT)
+        assert _wait(lambda: cancelled, timeout=3)
+        assert ended == [[4242]]
+
+    def test_background_work_past_the_limit_is_ended(self, client, monkeypatch) -> None:  # noqa: F811
+        procs: list = []
+        cancelled: list = []
+        self._alive_procs(monkeypatch, procs, cancelled, pid=4000)
+        ended = self._background(monkeypatch, listening=False)
+        monkeypatch.setattr(sessions_router, "ANOTHER_BRIDGE_BACKGROUND_WAIT_SECONDS", 0)
+        monkeypatch.setattr(sessions_router, "OVERDUE_GRACE_SECONDS", 0.3)
+        client.post("/sessions/sess-1/resume/queue", json={"message": "make the reel"})
+        assert _wait(lambda: procs and procs[0].stdin.lines)
+        procs[0].emit(TASK_STARTED)
+        procs[0].emit(RESULT)
+        assert _wait(lambda: cancelled, timeout=3)  # the agent ran too long
+        assert ended == [[4242]]
+
     def test_the_phone_note_warns_about_servers(self) -> None:
         assert "shopify theme dev" in sessions_router.PHONE_TURN_NOTE
         assert "localhost" in sessions_router.PHONE_TURN_NOTE
+
+
+def test_groups_listening_tells_a_server_from_a_job() -> None:
+    import subprocess
+
+    from services.claude_runner import groups_listening
+
+    def answer(code: int, out: str):
+        def run(args, **_kw):
+            assert args[:5] == ["lsof", "-nP", "-a", "-g", "10,20"]
+            return subprocess.CompletedProcess(args, code, stdout=out, stderr="")
+
+        return run
+
+    assert groups_listening([10, 20], run=answer(0, "12345\n")) is True  # a server
+    assert groups_listening([10, 20], run=answer(1, "")) is False  # a render, a build
+    assert groups_listening([10, 20], run=answer(2, "")) is True  # lsof failed: end as before
+    assert groups_listening([]) is False
+
+    def broken(args, **_kw):
+        raise OSError("no lsof")
+
+    assert groups_listening([10, 20], run=broken) is True
 
 
 def test_descendant_groups_finds_background_shells_in_their_own_groups() -> None:
