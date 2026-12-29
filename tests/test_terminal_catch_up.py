@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import importlib.util
+import io
 import json
 import time
 from datetime import datetime, timezone
@@ -148,3 +149,22 @@ def test_main_never_fails_a_prompt(monkeypatch: pytest.MonkeyPatch, capsys) -> N
     monkeypatch.setattr("sys.argv", ["terminal_catch_up.py"])
     assert hook.main() == 0
     assert capsys.readouterr().out == ""
+
+
+def _prompt(monkeypatch: pytest.MonkeyPatch, capsys, prompt: str) -> str:
+    payload = {"session_id": "s", "transcript_path": "/nowhere/s.jsonl", "prompt": prompt}
+    monkeypatch.setattr(hook.sys, "argv", ["hook"])
+    monkeypatch.setattr(hook.sys, "stdin", io.StringIO(json.dumps(payload)))
+    assert hook.main() == 0
+    out = capsys.readouterr().out
+    return json.loads(out)["hookSpecificOutput"]["additionalContext"] if out else ""
+
+
+def test_a_voice_message_asks_for_a_spoken_answer(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    # Also as the first message, when the chat has no transcript yet.
+    from routers.sessions import SPOKEN_REPLY_NOTE
+
+    assert SPOKEN_REPLY_NOTE in _prompt(monkeypatch, capsys, "how is it going \U0001f3a4")
+    assert '"SPEECH: "' in SPOKEN_REPLY_NOTE and "under 60 words" in SPOKEN_REPLY_NOTE
+    assert _prompt(monkeypatch, capsys, "typed at the Mac") == ""
+    assert _prompt(monkeypatch, capsys, "what does \U0001f3a4 mean?") == ""

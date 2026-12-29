@@ -6,6 +6,13 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Talk mode works in Synced (ticket 43): a voice message typed into the Mac
+  tab ends with a microphone, and the tab's hook then asks Claude for the
+  short spoken answer. The note lives in `services/spoken_reply_note.txt`,
+  shared with phone turns. App 1.22.0.
+
 ### Fixed
 
 - Claude ignored what the bridge tells it about a phone turn in every chat

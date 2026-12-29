@@ -243,23 +243,11 @@ PHONE_TURN_NOTE = (
 # only the paragraph that starts with "SPEECH:", as soon as it streams in,
 # so it goes first in the final answer and holds nothing that is hard to
 # say out loud.
+# In a file, since the Mac tab's hook (scripts/terminal_catch_up.py) gives the
+# same note to a voice message typed into the tab (ticket 43).
 SPOKEN_REPLY_NOTE = (
-    "Ken is talking with you hands-free from his phone (talk mode) and hears "
-    "only the spoken part of your reply; the rest shows on his screen. Start "
-    "your final answer with one paragraph that begins with \"SPEECH: \", "
-    "written to be heard: one to three short conversational sentences, under "
-    "60 words, in the language Ken spoke, that give the answer or say what "
-    "you did and what comes next. Say it the way "
-    "a person would in a call: leave out code, commands, formulas, file "
-    "paths, URLs, tables, version strings, long lists and small details, and "
-    "say they are on screen. Only when Ken explicitly asks to hear one of "
-    "them, say it in plain words (a formula as a sentence, not symbols), and "
-    "then the length limit doesn't apply. If you need a decision from Ken, end the "
-    "spoken paragraph with that question. Then leave a blank line and write "
-    "the full answer for the screen as usual. Write the SPEECH paragraph "
-    "once per reply, only in your final message, never in code blocks. Later "
-    "messages get one only when a note like this asks for it."
-)
+    Path(__file__).resolve().parent.parent / "services" / "spoken_reply_note.txt"
+).read_text(encoding="utf-8").strip()
 
 
 # Without it Claude copies the SPEECH paragraph of the replies before.

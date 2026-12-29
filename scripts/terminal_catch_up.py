@@ -13,6 +13,10 @@ tab hasn't seen (newer than when the tab started, and newer than the last
 catch-up), and hands them to Claude as context, like /sync-mobile does.
 It prints nothing when there are none, and nothing in a phone copy itself.
 
+A voice message typed into the tab by the bridge (talk mode in Synced, ticket
+43) ends with a microphone. For those it also asks for a short answer the
+phone can say, so the tab shows only Ken's own words.
+
 It must never block a prompt: every failure exits 0 with no output.
 """
 
@@ -41,6 +45,8 @@ MAX_TURN_CHARS = 2000
 SKIP_PREFIXES = ("<command-", "Caveat:", "<local-command", "<task-notification>", "<system-reminder>")
 # The bridge's own instructions in a phone message (services/phone_note.py).
 PHONE_NOTE = re.compile(r"\s*<system-reminder>\n\[another_bridge\] .*?\n</system-reminder>", re.S)
+VOICE_MARK = "\U0001f3a4"  # the app puts it after what Ken said (lib/voice/talkInTab.ts)
+SPOKEN_NOTE = Path(__file__).resolve().parent.parent / "services" / "spoken_reply_note.txt"
 EXT = {"image/png": "png", "image/jpeg": "jpg", "image/jpg": "jpg", "image/webp": "webp", "image/gif": "gif"}
 
 HEADER = (
@@ -160,6 +166,16 @@ def render(turns: list[tuple[float, str, str, list]], img_dir: Path = IMG_DIR) -
     return "\n".join(lines)
 
 
+def spoken_note(prompt: object, path: Path = SPOKEN_NOTE) -> Optional[str]:
+    """What Claude must know when the prompt is a voice message."""
+    if not isinstance(prompt, str) or not prompt.rstrip().endswith(VOICE_MARK):
+        return None
+    try:
+        return "This note is about this message only, not later ones. " + path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+
+
 def _marker(state_dir: Path, pid: int, session_id: str) -> Path:
     return state_dir / f"{pid}-{session_id}.json"
 
@@ -210,6 +226,20 @@ def prune(state_dir: Path = STATE_DIR) -> None:
             pass
 
 
+def _unseen(payload: dict) -> Optional[str]:
+    """The phone turns this tab hasn't seen. A new chat has no file yet."""
+    session_id = payload.get("session_id")
+    transcript = payload.get("transcript_path")
+    if not session_id or not transcript or not Path(transcript).is_file():
+        return None
+    process = find_process(os.getppid())
+    if process is None:
+        return None
+    context = catch_up(session_id, Path(transcript), process)
+    prune()
+    return context
+
+
 def main() -> int:
     try:
         if len(sys.argv) > 1 and sys.argv[1] == "--mark-seen":
@@ -218,15 +248,12 @@ def main() -> int:
                 mark_seen(process["sessionId"], process)
             return 0
         payload = json.loads(sys.stdin.read() or "{}")
-        session_id = payload.get("session_id")
-        transcript = payload.get("transcript_path")
-        if not session_id or not transcript or not Path(transcript).is_file():
-            return 0
-        process = find_process(os.getppid())
-        if process is None:
-            return 0
-        context = catch_up(session_id, Path(transcript), process)
-        prune()
+        note = spoken_note(payload.get("prompt"))
+        try:
+            seen = _unseen(payload)
+        except Exception:  # the note doesn't depend on it
+            seen = None
+        context = "\n\n".join(part for part in (seen, note) if part)
         if context:
             print(json.dumps({
                 "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": context}
