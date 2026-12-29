@@ -214,3 +214,96 @@ def press_escape(tty: str, run: Callable[..., subprocess.CompletedProcess] = sub
     if result.returncode != 0:
         raise OpenError(f"osascript exited {result.returncode}: {(result.stderr or '').strip()[:300]}")
     return (result.stdout or "").strip() == "sent"
+
+
+# Ticket 40 (Synced mode): type a phone message into the session's own
+# iTerm2 tab. Tested 2026-12-28 on throwaway tabs. Two traps found there:
+# iTerm2 names tabs by position, so when another tab closes while text is
+# being typed, a loop variable points at the NEXT tab. Every piece is
+# therefore written to the session by its unique id, and looked up again
+# by tty when that fails. And a big piece (or a bracketed paste) reaches
+# Claude wrapped as "pasted content", so text goes in small pieces.
+_FIND_SESSION = """on find(theTTY)
+    tell application "iTerm"
+        repeat with aWindow in windows
+            set n to 0
+            repeat with aTab in tabs of aWindow
+                set n to n + 1
+                repeat with aSession in sessions of aTab
+                    try
+                        if tty of aSession is theTTY then return {id of aWindow, n, unique id of aSession}
+                    end try
+                end repeat
+            end repeat
+        end repeat
+    end tell
+    return missing value
+end find
+"""
+
+TYPE_SCRIPT = _FIND_SESSION + """on run argv
+    set f to my find(item 1 of argv)
+    if f is missing value then return "missing"
+    repeat with i from 2 to (count of argv)
+        set done to false
+        repeat 4 times
+            try
+                tell application "iTerm" to tell session id (item 3 of f) of tab (item 2 of f) of window id (item 1 of f) to write text (item i of argv) newline no
+                set done to true
+                exit repeat
+            on error
+                delay 0.1
+                set f to my find(item 1 of argv)
+                if f is missing value then return "gone"
+            end try
+        end repeat
+        if not done then return "failed"
+        delay 0.02
+    end repeat
+    return "sent"
+end run
+"""
+
+SCREEN_SCRIPT = _FIND_SESSION + """on run argv
+    set f to my find(item 1 of argv)
+    if f is missing value then return "missing"
+    tell application "iTerm" to tell session id (item 3 of f) of tab (item 2 of f) of window id (item 1 of f) to return "screen" & linefeed & contents
+end run
+"""
+
+
+def _osascript(script: str, args: list[str], timeout: float, run: Callable[..., subprocess.CompletedProcess]) -> str:
+    # Over stdin with the values as arguments, so no text is ever quoted
+    # into AppleScript source.
+    try:
+        result = run(["osascript", "-", *args], input=script, capture_output=True, text=True, timeout=timeout)
+    except (OSError, ValueError, subprocess.SubprocessError) as err:
+        raise OpenError(f"osascript failed: {err}") from err
+    if result.returncode != 0:
+        raise OpenError(f"osascript exited {result.returncode}: {(result.stderr or '').strip()[-300:]}")
+    return result.stdout or ""
+
+
+def type_pieces(tty: str, pieces: list[str], run: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> bool:
+    """Type ``pieces`` in order into the iTerm2 session on ``tty``. False
+    when no iTerm2 session has that tty (nothing was typed). OpenError when
+    it stopped partway: part of the text may be in the tab."""
+    if not _TTY.match(tty):
+        raise OpenError(f"not a terminal device: {tty!r}")
+    out = _osascript(TYPE_SCRIPT, [tty, *pieces], OSASCRIPT_TIMEOUT_SECONDS + 0.1 * len(pieces), run).strip()
+    if out == "missing":
+        return False
+    if out != "sent":
+        raise OpenError(f"typing stopped partway: {out[:60]}")
+    return True
+
+
+def read_screen(tty: str, run: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> str | None:
+    """The text on the iTerm2 session's screen, or None when no iTerm2
+    session has that tty. A tab in the background redraws about once a
+    second, so this can be 1 to 3 seconds old."""
+    if not _TTY.match(tty):
+        raise OpenError(f"not a terminal device: {tty!r}")
+    out = _osascript(SCREEN_SCRIPT, [tty], OSASCRIPT_TIMEOUT_SECONDS, run)
+    head, _, body = out.partition("\n")
+    return body if head.strip() == "screen" else None

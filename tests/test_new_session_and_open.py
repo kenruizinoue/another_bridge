@@ -229,6 +229,28 @@ class TestPhoneTurnNote:
         for call in spawned:
             assert _flag(call["args"], "--append-system-prompt") == sessions_router.PHONE_TURN_NOTE
 
+    def test_talk_mode_turns_ask_for_a_spoken_answer_first(self, client, spawned) -> None:
+        # Ticket 38: the phone reads only the SPEECH paragraph aloud, so a
+        # talk-mode turn adds the spoken-reply note to the system prompt and
+        # leaves Ken's message as he said it.
+        with client.stream(
+            "POST", "/sessions/sess-1/resume/stream", json={"message": "how is it going", "spoken": True}
+        ) as r:
+            _events("".join(r.iter_text()))
+        note = _flag(spawned[0]["args"], "--append-system-prompt")
+        assert note == f"{sessions_router.PHONE_TURN_NOTE} {sessions_router.SPOKEN_REPLY_NOTE}"
+        spoken = sessions_router.SPOKEN_REPLY_NOTE
+        assert '"SPEECH: "' in spoken and "under 60 words" in spoken and "code" in spoken
+        assert spawned[0]["proc"].stdin.texts()[0] == "how is it going"  # no suffix in his message
+
+    def test_a_queued_talk_mode_message_keeps_the_note(self, client, spawned) -> None:
+        r = client.post("/sessions/sess-1/resume/queue", json={"message": "and now?", "spoken": True})
+        assert r.status_code == 200
+        deadline = time.time() + 2
+        while not spawned and time.time() < deadline:
+            time.sleep(0.01)
+        assert _flag(spawned[0]["args"], "--append-system-prompt").endswith(sessions_router.SPOKEN_REPLY_NOTE)
+
     def test_blocking_and_voice_turns_carry_the_short_note(self, client, monkeypatch) -> None:
         calls = []
 
@@ -246,8 +268,12 @@ class TestPhoneTurnNote:
 
     def test_the_note_says_background_work_may_run_for_hours(self) -> None:
         note = sessions_router.PHONE_TURN_NOTE
-        assert "Agent tool" in note and "run_in_background" in note and "up to 3 hours" in note
+        assert "Agent tool" in note and "run_in_background" in note and "up to 8 hours" in note
         assert "10 minutes" not in note
+        # Long jobs stay tracked (ticket 37): a detached job, or one only a
+        # Monitor watches, outlives this process with nobody to pick it up.
+        assert "timeout 28800000" in note and "nohup" in note and "Monitor" in note
+        assert "brief" in note  # agents don't see this note, so it goes in their brief
         short = sessions_router.SHORT_TURN_NOTE
         assert "5 minutes" in short and "don't start background agents" in short
 
@@ -258,8 +284,89 @@ class TestPhoneTurnNote:
             _events("".join(r.iter_text()))
         assert len(spawned) == 2
         for call in spawned:
-            assert call["env"]["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] == str(3 * 60 * 60 * 1000)
+            assert call["env"]["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] == str(8 * 60 * 60 * 1000)
             assert call["env"]["PATH"] == os.environ["PATH"]  # the bridge's own environment, plus the limit
+
+
+# ── Picking the model (ticket 39) ─────────────────────────────────────
+
+
+def _reply_on(tmp_path: Path, model: str) -> None:
+    """A reply lands in sess-1's transcript, written by ``model``."""
+    event = {"type": "assistant", "timestamp": "2026-06-30T11:00:00Z",
+             "message": {"role": "assistant", "model": model, "content": [{"type": "text", "text": "ok"}]}}
+    with (tmp_path / "projects" / "-encoded" / "sess-1.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps(event) + "\n")
+
+
+class TestPickModel:
+    @pytest.fixture(autouse=True)
+    def _no_picks(self):
+        sessions_router._picked_models.clear()
+        yield
+        sessions_router._picked_models.clear()
+
+    def _send(self, client) -> None:
+        with client.stream("POST", "/sessions/sess-1/resume/stream", json={"message": "hi"}) as r:
+            _events("".join(r.iter_text()))
+
+    def _status(self, client) -> dict:
+        return client.get("/sessions/sess-1/resume/status").json()["model"]
+
+    def test_lists_the_models_with_plain_names(self, client) -> None:
+        body = client.get("/sessions/models").json()
+        assert {"id": "claude-opus-5-6", "label": "Opus 5.6"} in body["models"]
+        assert body["default"]["id"] == sessions_router.ANOTHER_CODER_RESUME_MODEL
+
+    @pytest.mark.parametrize("model,label", [
+        ("claude-sonnet-5", "Sonnet 5"), ("claude-haiku-4-5-20251001", "Haiku 4.5"), ("other", "other"),
+    ])
+    def test_labels(self, model, label) -> None:
+        assert sessions_router.model_label(model) == label
+
+    def test_a_pick_runs_the_next_turn_and_ends_once_a_reply_used_it(self, client, spawned, tmp_path) -> None:
+        _reply_on(tmp_path, "claude-opus-5-5")
+        assert self._status(client) == {"current": {"id": "claude-opus-5-5", "label": "Opus 5.5"}, "next": None}
+        r = client.post("/sessions/sess-1/model", json={"model": "claude-sonnet-5-5"})
+        assert r.status_code == 200 and r.json()["next"]["label"] == "Sonnet 5.5"
+
+        self._send(client)  # the fake turn writes no reply, so the pick stays
+        assert _flag(spawned[0]["args"], "--model") == "claude-sonnet-5-5"
+        assert self._status(client)["next"]["id"] == "claude-sonnet-5-5"
+
+        _reply_on(tmp_path, "claude-sonnet-5-5")
+        sessions_router._settle_model("sess-1")
+        assert self._status(client)["next"] is None
+        # The Mac tab switches: the phone follows it again.
+        _reply_on(tmp_path, "claude-opus-5-6")
+        self._send(client)
+        assert _flag(spawned[1]["args"], "--model") == "claude-opus-5-6"
+
+    def test_picking_back_during_a_turn_is_kept(self, client, tmp_path) -> None:
+        _reply_on(tmp_path, "claude-opus-5-5")
+        with sessions_router._running_guard:
+            sessions_router._running_resumes["sess-1"] = time.time()  # started on another model
+        client.post("/sessions/sess-1/model", json={"model": "claude-opus-5-5"})
+        _reply_on(tmp_path, "claude-sonnet-5-5")
+        assert sessions_router._turn_model("sess-1") == "claude-opus-5-5"
+
+    def test_an_error_line_is_not_a_model(self, client, tmp_path) -> None:
+        _reply_on(tmp_path, "claude-opus-5-5")
+        _reply_on(tmp_path, "<synthetic>")
+        assert sessions_router._turn_model("sess-1") == "claude-opus-5-5"
+
+    def test_refuses_unknown_models_and_sessions(self, client, spawned) -> None:
+        assert client.post("/sessions/sess-1/model", json={"model": "--evil"}).status_code == 422
+        assert client.post("/sessions/nope/model", json={"model": "claude-opus-5-6"}).status_code == 404
+        assert client.post("/sessions/new/stream", json={"message": "hi", "model": "x"}).status_code == 422
+        assert spawned == []
+
+    def test_a_new_session_starts_on_the_picked_model(self, client, spawned) -> None:
+        with client.stream(
+            "POST", "/sessions/new/stream", json={"message": "hi", "model": "claude-haiku-5-5"}
+        ) as r:
+            _events("".join(r.iter_text()))
+        assert _flag(spawned[0]["args"], "--model") == "claude-haiku-5-5"
 
 
 # ── Open on Mac ───────────────────────────────────────────────────────

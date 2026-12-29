@@ -198,7 +198,7 @@ class TestQueuedMessages:
         self._hold(monkeypatch)
         r = client.post("/sessions/sess-1/resume/queue", json={"message": "one"}).json()
         items = _status(client)["queue_items"]
-        assert items == [{"id": r["id"], "preview": "one", "text": "one"}]
+        assert items == [{"id": r["id"], "preview": "one", "text": "one", "synced": False, "typing": False}]
 
     def test_delete_and_undo(self, client, monkeypatch) -> None:  # noqa: F811
         self._hold(monkeypatch)
@@ -428,6 +428,23 @@ class TestLingering:
         assert _wait(lambda: cancelled, timeout=3)
         assert ended == [[4242]]
 
+    def test_a_job_beside_a_server_keeps_the_turn(self, client, monkeypatch) -> None:  # noqa: F811
+        # A reel render runs beside its vite server (ticket 37): the server
+        # alone used to end the turn 2 minutes into a quiet render.
+        procs: list = []
+        cancelled: list = []
+        self._alive_procs(monkeypatch, procs, cancelled, pid=4000)
+        ended = self._background(monkeypatch, listening=False)
+        monkeypatch.setattr(sessions_router.claude_runner, "descendant_groups", lambda pid: [4242, 4343])
+        monkeypatch.setattr(sessions_router.claude_runner, "groups_listening", lambda groups: 4242 in groups)  # any listener in the list
+        client.post("/sessions/sess-1/resume/queue", json={"message": "render it"})
+        assert _wait(lambda: procs and procs[0].stdin.lines)
+        procs[0].emit(RESULT)
+        time.sleep(0.6)
+        assert cancelled == [] and ended == []
+        procs[0].killed = True
+        procs[0].end()
+
     def test_background_work_past_the_limit_is_ended(self, client, monkeypatch) -> None:  # noqa: F811
         procs: list = []
         cancelled: list = []
@@ -445,6 +462,23 @@ class TestLingering:
     def test_the_phone_note_warns_about_servers(self) -> None:
         assert "shopify theme dev" in sessions_router.PHONE_TURN_NOTE
         assert "localhost" in sessions_router.PHONE_TURN_NOTE
+
+
+def test_only_servers_needs_every_group_to_listen() -> None:
+    from services import claude_runner
+
+    def fake(groups, run=None):
+        return 10 in groups  # like lsof: any listener in the list; 10 is a server, 20 a render
+
+    real = claude_runner.groups_listening
+    claude_runner.groups_listening = fake
+    try:
+        assert claude_runner.only_servers([10]) is True
+        assert claude_runner.only_servers([10, 20]) is False
+        assert claude_runner.only_servers([20]) is False
+        assert claude_runner.only_servers([]) is False
+    finally:
+        claude_runner.groups_listening = real
 
 
 def test_groups_listening_tells_a_server_from_a_job() -> None:

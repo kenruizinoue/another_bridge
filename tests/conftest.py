@@ -33,6 +33,10 @@ from pathlib import Path
 # pytest evaluates conftest.py before collecting + importing test
 # modules, so this assignment lands first.
 os.environ.setdefault("ANOTHER_CODER_SESSION_DB_PATH", ":memory:")
+# The Mac's .env turns the tailnet check on (ticket 31), and test requests
+# carry no Tailscale header. Set before config loads .env, which keeps it;
+# the tests of that check set their own value.
+os.environ["ANOTHER_BRIDGE_TAILSCALE_LOGIN"] = ""
 
 import pytest
 
@@ -177,3 +181,17 @@ def _trash_in_tmp(tmp_path, monkeypatch):
     from routers import sessions as sessions_router
 
     monkeypatch.setattr(sessions_router, "ANOTHER_BRIDGE_TRASH_DIR", tmp_path / "trash")
+
+
+@pytest.fixture(autouse=True)
+def _no_real_typing(monkeypatch):
+    """No test types into, or reads, a real iTerm2 tab (ticket 40)."""
+    from services import mac_terminal, synced_tab
+
+    def refuse(*_args, **_kwargs):
+        raise mac_terminal.OpenError("a test reached the real iTerm2")
+
+    monkeypatch.setattr(mac_terminal, "_osascript", refuse)
+    yield
+    for state in (synced_tab._opened, synced_tab._reloaded, synced_tab._reloading, synced_tab._drafts, synced_tab._screens):
+        state.clear()

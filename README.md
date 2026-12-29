@@ -1,5 +1,7 @@
 # another_bridge
 
+![Security layers: eight checks between the internet and Claude Code on your Mac, and what they don't cover yet](docs/images/security_layers.png)
+
 > ⚠️ **Beta — use at your own risk.** Runs `claude --dangerously-skip-permissions` against a directory you choose. Set `WORKSPACE_ROOT` to a path you'd be OK losing, and never expose the bridge's API key in screenshots, recordings, or LLM prompts. Threat model: [`docs/SECURITY.md`](docs/SECURITY.md).
 
 FastAPI bridge that lets the AnotherAgent platform run **Claude Code** on your machine. Two surfaces:

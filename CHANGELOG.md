@@ -8,6 +8,36 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Synced mode (ticket 40): `synced: true` on `/sessions/{id}/resume/queue`
+  types the message into the session's own iTerm2 tab instead of running a
+  phone turn. It waits while Claude works or asks something there, never
+  types over unsent text, opens a tab when there is none, and reloads the
+  chat in the tab first when phone turns were added outside it. A message
+  leaves the queue only once it shows up in the transcript.
+  `POST /sessions/{id}/resume/queue/mode` moves waiting messages between
+  the two modes. `/resume/status` carries `synced`, new `held` reasons and
+  `terminal.waiting`. App 1.17.0.
+- `connectors: false` starts a phone turn without connectors (MCP servers),
+  whose tool lists cost tokens on every message. The app sends it unless
+  the chat's Connectors switch is on. Ticket 40.
+- The phone sees and picks the model (ticket 39). `GET /sessions/models`
+  lists `ANOTHER_BRIDGE_PHONE_MODELS`, `POST /sessions/{id}/model` sets it
+  for the next phone turns, `/resume/status` carries `model` (`current`,
+  `next`), and `/sessions/new/stream` takes `model`. A pick ends once a
+  reply has used it, so a later switch in a Mac tab is followed again.
+  Lines Claude Code writes itself (`<synthetic>`, after an API error) no
+  longer count as the session's model. App 1.15.0.
+  New phone sessions start on Opus 5.6 (was 5.5).
+- Talk mode on the phone (ticket 38): `spoken: true` on
+  `/sessions/{id}/resume/stream` and `/resume/queue` adds
+  `SPOKEN_REPLY_NOTE` to the turn's system prompt, so Claude opens its
+  final answer with a short "SPEECH:" paragraph written to be heard (no
+  code, formulas, paths or tables). The turn still streams, and Ken's
+  message no longer carries the app's old "[voice mode: ...]" note. Queued
+  talk-mode messages keep the flag. App 1.15.0.
+- The README opens with a diagram of the security layers
+  (`docs/images/security_layers.png`): the eight checks a request passes
+  on its way to Claude Code, and what they don't cover yet.
 - The phone reaches the bridge over Tailscale: `tailscale serve` publishes
   it on the tailnet only, and ngrok is off. With
   `ANOTHER_BRIDGE_TAILSCALE_LOGIN` set, a proxied request must carry the
@@ -137,6 +167,19 @@ project adheres to [Semantic Versioning](https://semver.org/).
   AnotherAgent routes. `/auth/verify` takes either key.
 
 ### Fixed
+
+- "Working in the Mac terminal" clears as soon as the tab's reply ends. It
+  stayed up to 20 more seconds, and held phone messages that long, because
+  Claude Code's end-of-turn line was ignored. App 1.17.1.
+- A finished helper agent in the tab counted as working for 2 more minutes;
+  now it stops at its final answer. One that is silent during a long command
+  counts for up to 30 minutes while the tab waits for it (was 2 minutes, so
+  a phone message could start a second copy meanwhile).
+- A long job started from the phone (a reel's 2-hour voicing, a render)
+  now runs to the end. Phone turns wait up to 8 hours for background work
+  (was 3), the phone note asks for long jobs as tracked background
+  commands with an 8-hour timeout instead of detached ones, and a job
+  running beside a server (a render beside vite) keeps the turn. Ticket 37.
 
 - Chats open and update fast however big the transcript is. The bridge
   reads only the lines added since the last request instead of the whole

@@ -185,6 +185,10 @@ can turn into a command line option. After this pass:
 | 34 | Long background work from the phone | Done (2026-11-23) |
 | 35 | Fast chats on big transcripts | Done (2026-11-30) |
 | 36 | Light file lists, one request per check, gzip | Done (2026-11-30) |
+| 37 | Phone-started jobs run up to 8 hours | Done (2026-12-10) |
+| 38 | Talk mode asks for a spoken answer first | Done (2026-12-24) |
+| 39 | See and pick the model from the phone | Done (2026-12-25) |
+| 40 | Synced mode: phone messages typed into the Mac tab; connectors off in Phone mode; "working in the Mac terminal" clears at the end of the reply | Done (2026-12-28) |
 
 ## Phase 1: stop the cheap attacks
 
@@ -1356,6 +1360,125 @@ Edge cases:
 Acceptance criteria:
 
 - 700 tests pass.
+
+### Ticket 37 - Phone-started jobs run up to 8 hours
+
+Status: Done (2026-12-10).
+
+Objective:
+
+- A reel started from the phone finishes, even when its voicing alone
+  takes 2 hours. On 2026-12-10 the Nora AI reel was asked for from the
+  phone at 08:50; its voicing finished at 10:47, but the turn's process
+  had ended at 09:54, so the build sat idle until Ken asked at 14:10.
+- Cause, read in the session transcripts (Claude Code 2.1.341):
+  - A background Bash command stops at its `timeout`; without one it was
+    cut after 30 minutes (09:24). The longest allowed is
+    `BASH_MAX_TIMEOUT_MS`.
+  - The builder then started the voicing detached (`nohup ... & disown`),
+    out of Claude Code's tracking, and watched its log with a Monitor,
+    which expires after 30 minutes at most.
+  - When that Monitor expired (09:54), the `claude -p` process had
+    nothing tracked left and exited within a second, as the builder woke.
+    The bridge log shows no linger or overdue stop.
+  - Next in line: a quiet render beside its vite server. The ticket 34
+    check ended a finished turn when any group left listened on a port, so
+    the server alone ended the turn 2 minutes into the render.
+- Fix:
+  - `BASH_MAX_TIMEOUT_MS` = 28800000 (8 hours) in `~/.claude/settings.json`
+    (Claude Code's own setting, outside this repo).
+  - `ANOTHER_BRIDGE_BACKGROUND_WAIT_SECONDS` default 8 hours (was 3).
+  - The phone note asks for long jobs as one `run_in_background` Bash
+    command with timeout 28800000, never detached and never watched only
+    by a Monitor, and to put that rule in every agent's brief (agents
+    don't see the note).
+  - `only_servers`: a finished, quiet turn is ended only when every group
+    it left is a server. A job beside a server keeps it.
+
+TDD work (`tests/test_turn_input_and_queue.py`,
+`tests/test_new_session_and_open.py`):
+
+- A job beside a server keeps the turn; `only_servers` needs every group
+  to listen.
+- The note says up to 8 hours and carries the long-job rule; streamed
+  turns get the 8-hour limit.
+
+Edge cases:
+
+- A job still running 8 hours after the last reply is ended, as before.
+- Mac terminal sessions don't exit by themselves, so only the timeout
+  part matters there.
+
+Acceptance criteria:
+
+- 702 tests pass.
+
+### Ticket 38 - Talk mode asks for a spoken answer first
+
+Status: Done (2026-12-24), with app ticket 38 (1.15.0).
+
+Objective:
+
+- In talk mode the phone should say a short answer written to be heard,
+  not read the whole reply with its code and formulas.
+
+Work:
+
+- `ResumeRequest.spoken`: on `/resume/stream` and `/resume/queue` it adds
+  `SPOKEN_REPLY_NOTE` after `PHONE_TURN_NOTE` (`_spoken_note`). The note
+  asks for one paragraph starting "SPEECH: " at the top of the final
+  answer: one to three sentences, under 60 words, in Ken's language, no
+  code, commands, formulas, paths, URLs, tables or number lists, and a
+  question at the end when Ken must decide. Queue items keep `spoken`.
+- Unlike `voice` (schema, blocking), the turn keeps streaming, so the
+  phone starts speaking as soon as the paragraph arrives.
+- Tests: a talk-mode stream and a queued talk-mode message carry the note,
+  and Ken's message goes on stdin as he said it.
+
+### Ticket 39 - See and pick the model from the phone
+
+Status: Done (2026-12-25), with app ticket 39 (1.15.0).
+
+Work:
+
+- A phone turn ran on the model of the session's latest reply, with no way
+  to see or change it. `_turn_model` is now the one place that decides: a
+  pick, else the latest reply's model, else `ANOTHER_CODER_RESUME_MODEL`.
+- Picks live in memory, like the queue. `_settle_model` drops one when a
+  turn ends and the transcript has a reply on it. A running turn keeps its
+  model.
+- Only models in `ANOTHER_BRIDGE_PHONE_MODELS` are accepted (422).
+
+### Ticket 40 - Synced mode: type into the Mac tab
+
+Status: Built (2026-12-28), with app ticket 41 (1.17.0). Live after the
+next bridge restart.
+
+Work:
+
+- `services/synced_tab.py`: `prepare` gets the tab ready or says why the
+  message waits; `type_message` types it and looks for it in the
+  transcript. `mac_terminal.type_pieces` and `read_screen` do the iTerm2
+  part. `_deliver_synced` runs both from the queue worker.
+- Tested on throwaway tabs on 2026-12-28 (Claude Code 2.1.358):
+  - iTerm2 names tabs by position. When another tab closed during typing,
+    a loop variable pointed at the next tab, so every piece goes to the
+    session's unique id.
+  - A big piece or a bracketed paste reaches Claude as "pasted content",
+    so text is typed in pieces of 150 characters with Ctrl+J between lines.
+  - A background tab redraws about once a second, so its screen can be 1
+    to 3 seconds old. Gray hints look like typed text there; one letter
+    typed and erased tells them apart, once per text.
+  - `/resume <its own id>` reloads a chat in its tab without the trust
+    question.
+- A message that was typed but never showed up is kept and not typed
+  again by itself, since it could be sent twice.
+- `/clear`, `/exit`, `/resume` and the like are refused: the tab would
+  leave the chat.
+
+Decisions: the "trust this folder" question is never answered by the
+bridge (see below); a chat in the home folder without an open tab waits
+there for Ken. Terminal.app is not supported, only iTerm2.
 
 ## Optional, not scheduled
 

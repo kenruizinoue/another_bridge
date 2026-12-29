@@ -367,7 +367,7 @@ class TestResume:
         # fixture session sess-1 has no message.model → Opus 5.5 fallback
         r = client.post("/sessions/sess-1/resume", json={"message": "hi"})
         assert r.status_code == 200
-        assert "claude-opus-5-5" in captured["args"]
+        assert "claude-opus-5-6" in captured["args"]
 
     def test_resume_stream_emits_sse_events(
         self, client: TestClient, monkeypatch: pytest.MonkeyPatch
@@ -495,6 +495,8 @@ class TestResume:
             "can_inject": False,
             "steers": [],
             "paused": False,
+            "model": {"current": {"id": "claude-opus-5-6", "label": "Opus 5.6"}, "next": None},
+            "synced": {"screen": None},
         }
         assert sessions_router._try_start_resume("sess-1") is True
         try:

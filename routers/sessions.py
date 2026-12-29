@@ -39,6 +39,7 @@ from config import (
     ANOTHER_BRIDGE_NEW_SESSION_CWD,
     ANOTHER_BRIDGE_OPEN_SKIP_PERMISSIONS,
     ANOTHER_BRIDGE_OPEN_WAIT_SECONDS,
+    ANOTHER_BRIDGE_PHONE_MODELS,
     ANOTHER_BRIDGE_TERMINAL_APP,
     ANOTHER_CODER_ATTACHMENTS_DIR,
     ANOTHER_CODER_RATE_LIMIT_SESSIONS,
@@ -46,7 +47,7 @@ from config import (
     ANOTHER_CODER_RESUME_TIMEOUT_SECONDS,
 )
 from jobs import job_manager
-from services import claude_runner, live_runs, mac_terminal, process_view, resume_listing, terminal_activity, turn_input
+from services import claude_runner, live_runs, mac_terminal, process_view, resume_listing, synced_tab, terminal_activity, turn_input
 from services.rate_limiter import limiter
 from services.session_index import _assistant_blocks, session_index
 
@@ -126,9 +127,20 @@ class ResumeRequest(BaseModel):
     images: list[ImageAttachment] = Field(default_factory=list, max_length=10)
     files: list[FileAttachment] = Field(default_factory=list, max_length=MAX_FILES)
     voice: bool = False
+    # Talk mode on the phone (ticket 38): a normal streamed turn whose
+    # system prompt asks for a short spoken answer first (SPOKEN_REPLY_NOTE).
+    # The phone reads only that part aloud. Unlike ``voice`` it keeps
+    # streaming and puts nothing into Ken's message.
+    spoken: bool = False
     # "Send anyway": run now even if the session is working in a terminal
     # tab or the running-turn cap is reached.
     force: bool = False
+    # Ticket 40. ``synced``: type the message into the session's Mac tab
+    # instead of running a phone turn (/resume/queue only). ``connectors``:
+    # false starts the phone turn without connectors (MCP servers), whose
+    # tool lists cost tokens on every message. Older apps send neither.
+    synced: bool = False
+    connectors: bool = True
 
 
 class NewSessionRequest(BaseModel):
@@ -143,6 +155,8 @@ class NewSessionRequest(BaseModel):
     name: str = Field(default="", max_length=120)
     # "Send anyway": start it even when the running-turn cap is reached.
     force: bool = False
+    # The model to run it on (ticket 39); empty means the bridge's default.
+    model: str = Field(default="", max_length=100)
 
 
 def _clean_session_name(name: str) -> str:
@@ -216,8 +230,38 @@ PHONE_TURN_NOTE = (
     "When one finishes you continue in this same process and Ken sees your "
     "follow-up on the phone, so a long job such as a reel build can run in the "
     "background: say in your reply that it continues and that you will report "
-    "when it is done. " + _NO_SERVERS
+    "when it is done. Run a long job (voicing, a render, a build) as one Bash "
+    "command with run_in_background and timeout 28800000 (8 hours). Never "
+    "detach it (nohup, disown, setsid, a trailing &) and never leave it watched "
+    "only by a Monitor, which expires after 30 minutes: this process ends as "
+    "soon as nothing it tracks is running, and a detached job then finishes "
+    "with nobody to pick it up. Agents don't see this note, so put this rule "
+    "in the brief of every agent you start. " + _NO_SERVERS
 )
+
+# Talk mode (ticket 38): Ken is listening, not reading. The phone speaks
+# only the paragraph that starts with "SPEECH:", as soon as it streams in,
+# so it goes first in the final answer and holds nothing that is hard to
+# say out loud.
+SPOKEN_REPLY_NOTE = (
+    "Ken is talking with you hands-free from his phone (talk mode) and hears "
+    "only the spoken part of your reply; the rest shows on his screen. Start "
+    "your final answer with one paragraph that begins with \"SPEECH: \", "
+    "written to be heard: one to three short conversational sentences, under "
+    "60 words, in the language Ken spoke, that give the answer or say what "
+    "you did and what comes next. Never put code, commands, formulas, file "
+    "paths, URLs, tables, version strings or lists of numbers in it; say "
+    "they are on screen instead. If you need a decision from Ken, end the "
+    "spoken paragraph with that question. Then leave a blank line and write "
+    "the full answer for the screen as usual. Write the SPEECH paragraph "
+    "once per reply, only in your final message, never in code blocks."
+)
+
+
+def _spoken_note(spoken: bool) -> str:
+    """The streamed-turn note, with the talk-mode part when asked."""
+    return f"{PHONE_TURN_NOTE} {SPOKEN_REPLY_NOTE}" if spoken else PHONE_TURN_NOTE
+
 
 # Blocking turns (voice, and the older POST /resume): the request waits for
 # the whole process and ends it at ANOTHER_CODER_RESUME_TIMEOUT_SECONDS.
@@ -239,14 +283,25 @@ def _phone_env() -> dict[str, str]:
     }
 
 
-def _phone_flags(note: str = PHONE_TURN_NOTE) -> list[str]:
+# Ticket 40: without this, Claude would look for a tool that isn't there.
+CONNECTORS_OFF_NOTE = (
+    "Connectors (MCP servers, such as Gmail or Canva) are off for this turn to "
+    "save tokens. If the task needs one, say so and ask Ken to turn on "
+    "Connectors in the app: tap the Phone label at the top of the chat."
+)
+
+
+def _phone_flags(note: str = PHONE_TURN_NOTE, connectors: bool = True) -> list[str]:
     """Flags for every phone-driven turn, new or resumed."""
+    if not connectors:
+        # No --mcp-config with it, so no server loads at all.
+        return ["--strict-mcp-config"] + _phone_flags(f"{note} {CONNECTORS_OFF_NOTE}")
     return ["--disallowed-tools", MAC_VOICE_TOOLS, "--append-system-prompt", note]
 
 
-def _resume_flags(session_id: str, note: str = PHONE_TURN_NOTE) -> list[str]:
+def _resume_flags(session_id: str, note: str = PHONE_TURN_NOTE, connectors: bool = True) -> list[str]:
     """Base flags for every mobile-driven resume."""
-    return ["--resume", session_id] + _phone_flags(note)
+    return ["--resume", session_id] + _phone_flags(note, connectors)
 
 
 def _voice_flags(session_id: str) -> list[str]:
@@ -412,7 +467,68 @@ def _end_resume(session_id: str) -> None:
     turn_input.drop(session_id)
     with _jobs_guard:
         _turn_jobs.pop(session_id, None)
+    _settle_model(session_id)
     _show_in_resume(session_id)
+
+
+# ── The model of a session's phone turns (ticket 39) ──────────────────
+# A session runs on the model of its latest reply, wherever that ran. A
+# pick from the phone wins until a reply on it is in the transcript; then
+# it is dropped, so a later /model in a Mac tab is followed again. Kept in
+# memory, like the queue.
+_picked_models: dict[str, str] = {}
+_models_guard = threading.Lock()
+
+
+def model_label(model: str) -> str:
+    """``claude-opus-5-6`` -> ``Opus 5.6``; an unknown shape stays as is."""
+    m = re.fullmatch(r"claude-([a-z]+)-(\d{1,2})(?:-(\d{1,2}))?(?:-\d{8})?(\[1m\])?", model)
+    if m is None:
+        return model
+    name, major, minor, _ = m.groups()
+    return f"{name.capitalize()} {major}" + (f".{minor}" if minor else "")
+
+
+def _model_ref(model: str) -> dict[str, str]:
+    return {"id": model, "label": model_label(model)}
+
+
+def _check_model(model: str) -> str:
+    if model not in ANOTHER_BRIDGE_PHONE_MODELS:
+        raise HTTPException(status_code=422, detail=f"the bridge doesn't offer the model {model[:60]}")
+    return model
+
+
+def _turn_model(session_id: str) -> str:
+    """What the session's next phone turn runs on."""
+    with _models_guard:
+        picked = _picked_models.get(session_id)
+    return picked or session_index.latest_model(session_id) or ANOTHER_CODER_RESUME_MODEL
+
+
+def _settle_model(session_id: str) -> None:
+    """Drop a pick its replies already run on. Not while a turn runs: that
+    turn may still be about to write a reply from another model."""
+    with _models_guard:
+        picked = _picked_models.get(session_id)
+    if picked is None or _resume_started_at(session_id) is not None:
+        return
+    if session_index.latest_model(session_id) == picked:
+        with _models_guard:
+            if _picked_models.get(session_id) == picked:
+                _picked_models.pop(session_id)
+
+
+def _model_status(session_id: str) -> dict[str, Any]:
+    """``current`` = the latest reply's model (the default before one);
+    ``next`` = a pick that no reply has used yet, else None."""
+    current = session_index.latest_model(session_id) or ANOTHER_CODER_RESUME_MODEL
+    with _models_guard:
+        picked = _picked_models.get(session_id)
+    return {
+        "current": _model_ref(current),
+        "next": _model_ref(picked) if picked and picked != current else None,
+    }
 
 
 def _show_in_resume(session_id: str) -> None:
@@ -552,7 +668,7 @@ def _end_if_lingering(session_id: str, inp: "turn_input.TurnInput", proc, job_id
             time.sleep(LINGER_POLL_SECONDS)
             continue
         left = claude_runner.descendant_groups(pid) if isinstance(pid, int) else []
-        if not overdue and left and not claude_runner.groups_listening(left):
+        if not overdue and left and not claude_runner.only_servers(left):
             if not told:
                 log.info("resume.background_running", session_id=session_id, job_id=job_id, background_groups=left)
                 told = True
@@ -565,17 +681,24 @@ def _end_if_lingering(session_id: str, inp: "turn_input.TurnInput", proc, job_id
         return
 
 
-def _spawn_streaming(session_id: str, cwd: str, message: str, images: list, job_id: str):
+def _spawn_streaming(
+    session_id: str, cwd: str, message: str, images: list, job_id: str, spoken: bool = False,
+    connectors: bool = True,
+):
     """Start ``claude --resume`` with token streaming and an open stream-json
-    input (the message, images included, goes on stdin). Returns the
-    subprocess context manager."""
-    model = session_index.latest_model(session_id) or ANOTHER_CODER_RESUME_MODEL
-    flags = ["--verbose", "--include-partial-messages", "--replay-user-messages"] + _resume_flags(session_id)
+    input (the message, images included, goes on stdin). ``spoken`` adds the
+    talk-mode note (ticket 38). Returns the subprocess context manager."""
+    model = _turn_model(session_id)
+    flags = ["--verbose", "--include-partial-messages", "--replay-user-messages"] + _resume_flags(
+        session_id, _spoken_note(spoken), connectors
+    )
     args = claude_runner.build_claude_stdin_args(model=model, output_format="stream-json", extra_flags=flags)
     return _open_turn(session_id, args, cwd, job_id, message, images)
 
 
-def _spawn_new_session(session_id: str, cwd: str, message: str, images: list, name: str, job_id: str):
+def _spawn_new_session(
+    session_id: str, cwd: str, message: str, images: list, name: str, job_id: str, model: str = ""
+):
     """Start a brand-new session with a known id (``--session-id``) and
     token streaming. Same flags as a phone resume, minus ``--resume``."""
     flags = [
@@ -584,7 +707,7 @@ def _spawn_new_session(session_id: str, cwd: str, message: str, images: list, na
     if name:
         flags += ["--name", name]
     args = claude_runner.build_claude_stdin_args(
-        model=ANOTHER_CODER_RESUME_MODEL, output_format="stream-json", extra_flags=flags
+        model=model or ANOTHER_CODER_RESUME_MODEL, output_format="stream-json", extra_flags=flags
     )
     return _open_turn(session_id, args, cwd, job_id, message, images)
 
@@ -615,7 +738,8 @@ def _running_elsewhere(session_id: str) -> list[dict[str, str]]:
 # and pulls the transcript when it comes back.
 # Queue items are {"message": str (footer already applied),
 # "images": list[ImageAttachment], "preview": str, "voice": bool,
-# "force": bool}. The worker also waits while the session works in a
+# "force": bool, "spoken": bool, "connectors": bool, "synced": bool}. A
+# ``synced`` one is typed into the session's Mac tab (ticket 40). The worker also waits while the session works in a
 # terminal tab or the running-turn cap is reached; ``_holds`` records why,
 # for /resume/status.
 _queues: dict[str, list[dict]] = {}
@@ -650,6 +774,92 @@ def _queued(session_id: str) -> list[str]:
         return [it["preview"] for it in _queues.get(session_id, ())]
 
 
+# How often a message waiting for its Mac tab looks at the tab again.
+SYNCED_POLL_SECONDS = 1.5
+_IMAGE_EXTENSIONS = {"image/png": "png", "image/webp": "webp", "image/gif": "gif"}
+
+
+def _check_synced(message: str) -> None:
+    command = synced_tab.leaving_command(message)
+    if command:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{command} would leave this chat in the Mac tab, so Synced mode doesn't send it",
+        )
+
+
+def _save_images(session_id: str, images: list[ImageAttachment]) -> list[str]:
+    """Photos as files: a terminal tab can only be given their paths."""
+    if not images:
+        return []
+    folder = ANOTHER_CODER_ATTACHMENTS_DIR / re.sub(r"[^A-Za-z0-9_-]", "_", session_id)
+    folder.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for img in images:
+        target = folder / f"{uuid.uuid4().hex[:8]}-photo.{_IMAGE_EXTENSIONS.get(img.media_type, 'jpg')}"
+        target.write_bytes(base64.b64decode(img.data))
+        paths.append(str(target))
+    return paths
+
+
+def _with_photos_footer(message: str, paths: list[str]) -> str:
+    if not paths:
+        return message
+    listing = "\n".join(f"- {p}" for p in paths)
+    footer = f"Photos from the phone, saved on this Mac (open them with the Read tool):\n{listing}"
+    return f"{message}\n\n{footer}" if message else footer
+
+
+def _open_synced_tab(session_id: str, cwd: str) -> None:
+    command = mac_terminal.resume_command(
+        session_id, cwd, skip_permissions=ANOTHER_BRIDGE_OPEN_SKIP_PERMISSIONS
+    )
+    mac_terminal.open_tab(command, "iterm")
+
+
+def _deliver_synced(session_id: str, cwd: str, item: dict) -> str | None:
+    """Type the first queued message into the session's Mac tab (ticket
+    40). None once it arrived and left the queue, else why it waits. It
+    stays in the queue, marked ``typing``, until it is seen in the
+    transcript, so the phone never thinks nothing is going on."""
+    if _resume_started_at(session_id) is not None:
+        return "busy"  # a phone turn still writes this chat
+    if item.get("problem"):
+        return item["problem"]  # waits for Send now or Delete
+    transcript = session_index.transcript_path(session_id)
+    try:
+        ready = synced_tab.prepare(
+            session_id, transcript, lambda: _open_synced_tab(session_id, cwd),
+            force=bool(item.get("force")), over_background=bool(item.get("over_background")),
+        )
+        if isinstance(ready, str):
+            return ready
+        with _queue_guard:
+            queue = _queues.get(session_id) or []
+            if not queue or queue[0] is not item or session_id in _paused or not item.get("synced"):
+                return "busy"  # deleted, moved or switched meanwhile: look again
+            item["typing"] = True
+            _holds.pop(session_id, None)
+        message = _with_photos_footer(item["message"], _save_images(session_id, item["images"]))
+        sent = synced_tab.type_message(session_id, ready, message, transcript)
+    except (mac_terminal.OpenError, OSError, ValueError) as err:
+        log.error("synced.failed", session_id=session_id, error=str(err)[:300])
+        sent = False
+        if not item.get("typing"):
+            return "no_tab"
+    with _queue_guard:
+        item.pop("typing", None)
+        if sent:
+            queue = _queues.get(session_id) or []
+            if item in queue:
+                queue.remove(item)
+            log.info("synced.sent", session_id=session_id, chars=len(item["message"]))
+            return None
+        item["problem"] = "unconfirmed"
+        item["force"] = False
+    return "unconfirmed"
+
+
 def _drain_queue(session_id: str, cwd: str) -> None:
     """Process a session's queued messages one at a time, in order. Runs
     on its own daemon thread so it outlives the enqueue request."""
@@ -669,9 +879,25 @@ def _drain_queue(session_id: str, cwd: str) -> None:
                 paused = True
             else:
                 paused = False
-            force = bool(_queues[session_id][0].get("force"))
+            first = _queues[session_id][0]
+            force = bool(first.get("force"))
         if paused:
             time.sleep(min(HOLD_POLL_SECONDS, 0.5))
+            continue
+
+        if first.get("synced"):
+            try:
+                reason = _deliver_synced(session_id, cwd, first)
+            except Exception as err:  # never kill the worker
+                log.error("synced.crashed", session_id=session_id, error=str(err)[:300])
+                reason = "no_tab"
+            with _queue_guard:
+                if reason is None or reason == "busy":
+                    _holds.pop(session_id, None)
+                else:
+                    _holds[session_id] = reason
+            if reason is not None:
+                time.sleep(min(SYNCED_POLL_SECONDS, HOLD_POLL_SECONDS))
             continue
 
         # Wait until the session is free: no bridge turn on it, not
@@ -705,7 +931,8 @@ def _drain_queue(session_id: str, cwd: str) -> None:
                 # it, with no 300 s cut (ticket 8 adds one deadline for all).
                 run = _live_run(session_id)
                 with _spawn_streaming(
-                    session_id, cwd, item["message"], item["images"], job.job_id
+                    session_id, cwd, item["message"], item["images"], job.job_id,
+                    spoken=bool(item.get("spoken")), connectors=item.get("connectors", True),
                 ) as proc:
                     inp = turn_input.get(session_id)
                     for raw in proc.stdout:
@@ -719,7 +946,7 @@ def _drain_queue(session_id: str, cwd: str) -> None:
 def _run_queued_voice(session_id: str, cwd: str, item: dict, job_id: str) -> None:
     """A queued voice turn: blocking json output for the schema guarantee,
     so it has no live events (an attached phone just waits for done)."""
-    model = session_index.latest_model(session_id) or ANOTHER_CODER_RESUME_MODEL
+    model = _turn_model(session_id)
     if item["images"]:
         args = claude_runner.build_claude_stdin_args(
             model=model, output_format="json", extra_flags=_voice_flags(session_id)
@@ -740,7 +967,8 @@ def _run_queued_voice(session_id: str, cwd: str, item: dict, job_id: str) -> Non
 
 def _enqueue(
     session_id: str, cwd: str, message: str, images: list, preview: str,
-    voice: bool = False, force: bool = False, text: str | None = None,
+    voice: bool = False, force: bool = False, text: str | None = None, spoken: bool = False,
+    connectors: bool = True, synced: bool = False,
 ) -> tuple[int, str]:
     """Append a message (+ images) and ensure a drain worker is running.
     ``message`` already carries the attached-files footer; ``text`` is what
@@ -752,6 +980,7 @@ def _enqueue(
             {
                 "id": item_id, "message": message, "text": message if text is None else text,
                 "images": images, "preview": preview, "voice": voice, "force": force,
+                "spoken": spoken, "connectors": connectors, "synced": synced,
             }
         )
         depth = len(_queues[session_id])
@@ -773,7 +1002,10 @@ def _queue_items(session_id: str) -> list[dict]:
     Edit (ticket 26)."""
     with _queue_guard:
         return [
-            {"id": it.get("id"), "preview": it["preview"], "text": it.get("text", it["message"])}
+            {
+                "id": it.get("id"), "preview": it["preview"], "text": it.get("text", it["message"]),
+                "synced": bool(it.get("synced")), "typing": bool(it.get("typing")),
+            }
             for it in _queues.get(session_id, ())
         ]
 
@@ -829,6 +1061,17 @@ def list_sessions(
             )
         card["terminal"] = state.as_dict() if state else None
     return {"sessions": sessions, "total": total, "limit": limit, "offset": offset}
+
+
+@router.get("/sessions/models")
+@limiter.limit(ANOTHER_CODER_RATE_LIMIT_SESSIONS)
+def list_models(request: Request) -> dict[str, Any]:
+    """The models the phone can pick, and the one new sessions start on.
+    Declared before /sessions/{session_id}, which would match it too."""
+    return {
+        "models": [_model_ref(m) for m in ANOTHER_BRIDGE_PHONE_MODELS],
+        "default": _model_ref(ANOTHER_CODER_RESUME_MODEL),
+    }
 
 
 @router.get("/sessions/{session_id}/messages")
@@ -911,7 +1154,7 @@ def resume_session(request: Request, session_id: str, body: ResumeRequest) -> di
     if reason is not None:
         raise HTTPException(status_code=409, detail=_HOLD_MESSAGES[reason])
     try:
-        model = session_index.latest_model(session_id) or ANOTHER_CODER_RESUME_MODEL
+        model = _turn_model(session_id)
         job = job_manager.create(kind="resume_session")
         log.info("resume_session.spawning", session_id=session_id, cwd=cwd, job_id=job.job_id)
         if body.images:
@@ -998,12 +1241,15 @@ def resume_session_stream(request: Request, session_id: str, body: ResumeRequest
             return
         if reason is not None:
             yield from _queued_sse(
-                session_id, cwd, message, images, preview, reason, voice=False, text=body.message.strip()
+                session_id, cwd, message, images, preview, reason, voice=False,
+                text=body.message.strip(), spoken=body.spoken, connectors=body.connectors,
             )
             return
         yield from _run_claimed_turn(
             session_id,
-            lambda job_id: _spawn_streaming(session_id, cwd, message, images, job_id),
+            lambda job_id: _spawn_streaming(
+                session_id, cwd, message, images, job_id, spoken=body.spoken, connectors=body.connectors
+            ),
             kind="resume_session_stream",
             event="resume_stream.spawning",
             cwd=cwd,
@@ -1056,12 +1302,14 @@ def _run_claimed_turn(
 
 def _queued_sse(
     session_id: str, cwd: str, message: str, images: list, preview: str, reason: str, *, voice: bool,
-    text: str | None = None,
+    text: str | None = None, spoken: bool = False, connectors: bool = True,
 ) -> Iterator[str]:
     """Queue a held message and tell the phone why, instead of starting a
     second copy of a session that is working in a terminal tab (or going
     past the running-turn cap). The queue runs it once that clears."""
-    depth, _ = _enqueue(session_id, cwd, message, images, preview, voice=voice, text=text)
+    depth, _ = _enqueue(
+        session_id, cwd, message, images, preview, voice=voice, text=text, spoken=spoken, connectors=connectors
+    )
     log.info("resume_stream.held", session_id=session_id, reason=reason, queued=depth)
     yield _sse("queued", {"reason": reason, "queued": depth, "message": _HOLD_MESSAGES[reason]})
     yield _sse("done", {"session_id": session_id})
@@ -1091,7 +1339,7 @@ def _voice_stream_response(
 
         def _worker() -> None:
             try:
-                model = session_index.latest_model(session_id) or ANOTHER_CODER_RESUME_MODEL
+                model = _turn_model(session_id)
                 job = job_manager.create(kind="resume_session_voice")
                 log.info(
                     "resume_voice.spawning", session_id=session_id, cwd=cwd, job_id=job.job_id
@@ -1174,14 +1422,42 @@ def enqueue_resume(request: Request, session_id: str, body: ResumeRequest) -> di
     message = body.message.strip()
     if not message and not body.images and not body.files:
         raise HTTPException(status_code=422, detail="message, images, or files required")
+    if body.synced:
+        _check_synced(message)
+        synced_tab.forget_open(session_id)
     preview = _preview(message, body.images, body.files)
     message = _with_files_footer(message, _save_files(session_id, body.files))
 
     depth, item_id = _enqueue(
         session_id, cwd, message, body.images, preview, voice=body.voice, force=body.force,
-        text=body.message.strip(),
+        text=body.message.strip(), spoken=body.spoken, connectors=body.connectors, synced=body.synced,
     )
     return {"ok": True, "session_id": session_id, "queued": depth, "id": item_id}
+
+
+class QueueModeRequest(BaseModel):
+    synced: bool
+    connectors: bool = True
+
+
+@router.post("/sessions/{session_id}/resume/queue/mode")
+@limiter.limit(ANOTHER_CODER_RATE_LIMIT_SESSIONS)
+def set_queue_mode(request: Request, session_id: str, body: QueueModeRequest) -> dict[str, Any]:
+    """Ken switched the chat between Phone and Synced (ticket 40): the
+    messages still waiting go the new way too. One being typed stays."""
+    _card_cwd(session_id)
+    changed = 0
+    with _queue_guard:
+        for item in _queues.get(session_id, ()):
+            if item.get("typing") or item.get("voice"):
+                continue
+            if body.synced and synced_tab.leaving_command(item["message"]):
+                continue
+            item.update(synced=body.synced, connectors=body.connectors, force=False, problem=None, over_background=False)
+            changed += 1
+    synced_tab.forget_open(session_id)
+    return {"ok": True, "session_id": session_id, "changed": changed}
+
 
 
 @router.post("/sessions/{session_id}/resume/queue/release")
@@ -1193,7 +1469,7 @@ def release_queue(request: Request, session_id: str) -> dict[str, Any]:
     with _queue_guard:
         items = _queues.get(session_id) or []
         for item in items:
-            item["force"] = True
+            item.update(force=True, problem=None)
     log.info("resume_queue.released", session_id=session_id, count=len(items))
     return {"ok": True, "session_id": session_id, "released": len(items)}
 
@@ -1259,7 +1535,33 @@ def _resume_status(session_id: str) -> dict[str, Any]:
         "can_inject": bool(inp and inp.open),
         "steers": inp.steers() if inp else [],
         "paused": session_id in _paused,
+        # Ticket 39: the model it runs on, and a pick waiting for its turn.
+        "model": _model_status(session_id),
+        # Ticket 40: what the Mac tab shows while a message waits on a
+        # question there. Its presence also tells the app that this bridge
+        # knows Synced mode.
+        "synced": {"screen": synced_tab.screen_of(session_id) if held in ("trust", "question") else None},
     }
+
+
+class ModelRequest(BaseModel):
+    model: str = Field(min_length=1, max_length=100)
+
+
+@router.post("/sessions/{session_id}/model")
+@limiter.limit(ANOTHER_CODER_RATE_LIMIT_SESSIONS)
+def pick_model(request: Request, session_id: str, body: ModelRequest) -> dict[str, Any]:
+    """Run the session's next phone turns on another model (ticket 39),
+    queued messages, talk mode and voice included. A turn already running
+    keeps its model. 404 unknown id, 422 a model the bridge doesn't offer."""
+    if session_index.transcript_path(session_id) is None:
+        raise HTTPException(status_code=404, detail=f"session not found: {session_id}")
+    model = _check_model(body.model)
+    with _models_guard:
+        _picked_models[session_id] = model
+    _settle_model(session_id)
+    log.info("session.model_picked", session_id=session_id, model=model)
+    return _model_status(session_id)
 
 
 class QueueEditRequest(BaseModel):
@@ -1437,6 +1739,7 @@ def delete_queued(request: Request, session_id: str, item_id: str) -> dict[str, 
         if found is None:
             raise HTTPException(status_code=404, detail="that message is not in the queue any more")
         index, item = found
+        _refuse_while_typing(item)
         _queues[session_id].pop(index)
         for key in [k for k, (_, _, t) in _trash.items() if now - t > TRASH_SECONDS]:
             _trash.pop(key, None)
@@ -1473,12 +1776,20 @@ def edit_queued(request: Request, session_id: str, item_id: str, body: QueueEdit
         if found is None:
             raise HTTPException(status_code=404, detail="that message is not in the queue any more")
         _, item = found
+        _refuse_while_typing(item)
+        if item.get("synced"):
+            _check_synced(text)
         old_text = item.get("text", item["message"])
         footer = item["message"][len(old_text):] if item["message"].startswith(old_text) else ""
         item["text"] = text
         item["message"] = text + footer
         item["preview"] = text
     return {"ok": True, "session_id": session_id, "id": item_id}
+
+
+def _refuse_while_typing(item: dict) -> None:
+    if item.get("typing"):
+        raise HTTPException(status_code=409, detail="that message is being typed into the Mac tab right now")
 
 
 def _send_item_now(session_id: str, item_id: str) -> str:
@@ -1492,8 +1803,15 @@ def _send_item_now(session_id: str, item_id: str) -> str:
         if found is None:
             raise HTTPException(status_code=404, detail="that message is not in the queue any more")
         index, item = found
+        _refuse_while_typing(item)
         _queues[session_id].pop(index)
-    if inp is not None and inp.open:
+    if item.get("synced"):
+        item["problem"] = None
+        with _queue_guard:
+            # Only when the phone was showing that a reload would stop a job.
+            item["over_background"] = _holds.get(session_id) == "background"
+        synced_tab.forget_open(session_id)
+    elif inp is not None and inp.open:
         entry = inp.steer(item["message"], [_image_dict(i) for i in item["images"]], steer_id=item_id)
         if entry is not None:
             _publish_steer(session_id, entry, item["preview"])
@@ -1565,6 +1883,7 @@ def new_session_stream(request: Request, body: NewSessionRequest):
     if not message and not body.images and not body.files:
         raise HTTPException(status_code=422, detail="message, images, or files required")
     name = _clean_session_name(body.name)
+    model = _check_model(body.model) if body.model else ""
     cwd = Path(ANOTHER_BRIDGE_NEW_SESSION_CWD)
     if not cwd.is_dir():
         raise HTTPException(status_code=503, detail="the folder for new sessions is missing on the Mac")
@@ -1592,7 +1911,7 @@ def new_session_stream(request: Request, body: NewSessionRequest):
             return
         yield from _run_claimed_turn(
             session_id,
-            lambda job_id: _spawn_new_session(session_id, str(cwd), message, images, name, job_id),
+            lambda job_id: _spawn_new_session(session_id, str(cwd), message, images, name, job_id, model),
             kind="new_session_stream",
             event="new_session.spawning",
             cwd=str(cwd),

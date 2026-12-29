@@ -79,7 +79,7 @@ def test_busy_terminal_is_active(tmp_path: Path) -> None:
     _record(tmp_path, "s1", status="busy")
     state = TerminalWatch(tmp_path, own_pid=1).state("s1", None)
     assert state is not None and state.busy and state.active
-    assert state.as_dict() == {"open": True, "busy": True, "active": True, "agents": 0}
+    assert state.as_dict() == {"open": True, "busy": True, "active": True, "agents": 0, "waiting": False}
 
 
 def test_idle_and_quiet_terminal_is_open_but_not_active(tmp_path: Path) -> None:
@@ -107,6 +107,73 @@ def test_a_finished_terminal_turn_frees_the_phone_after_the_line_window(tmp_path
     _append(transcript, "cli", seconds_ago=60)
     state = TerminalWatch(tmp_path / "sessions", own_pid=1).state("s1", transcript)
     assert state is not None and not state.active
+
+
+def _end_turn(path: Path) -> None:
+    line = {"type": "system", "subtype": "turn_duration", "entrypoint": "cli", "timestamp": _iso()}
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(line) + "\n")
+
+
+def test_an_ended_turn_frees_the_phone_at_once(tmp_path: Path) -> None:
+    # "working in the Mac terminal" stayed about 20 s after every reply
+    # (December 28, 2026), although Claude Code had marked the turn's end.
+    _record(tmp_path / "sessions", "s1")
+    transcript = tmp_path / "proj" / "s1.jsonl"
+    _append(transcript, "cli", seconds_ago=1)
+    _end_turn(transcript)
+    watch = TerminalWatch(tmp_path / "sessions", own_pid=1)
+    state = watch.state("s1", transcript)
+    assert state is not None and not state.active
+    _append(transcript, "cli")  # the next turn started
+    state = watch.state("s1", transcript)
+    assert state is not None and state.active
+
+
+def test_an_ended_turn_still_counts_while_busy_or_with_agents(tmp_path: Path) -> None:
+    transcript = tmp_path / "proj" / "s1.jsonl"
+    _append(transcript, "cli", seconds_ago=1)
+    _end_turn(transcript)
+    watch = TerminalWatch(tmp_path / "sessions", own_pid=1)
+    _record(tmp_path / "sessions", "s1", status="busy")
+    state = watch.state("s1", transcript)
+    assert state is not None and state.active
+    _record(tmp_path / "sessions", "s1")
+    _append(transcript.parent / "s1" / "subagents" / "agent-a.jsonl", "cli", seconds_ago=60)
+    state = watch.state("s1", transcript)
+    assert state is not None and state.active and state.agents == 1
+
+
+def _agent_line(path: Path, seconds_ago: float, stop: str | None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = {"type": "assistant", "entrypoint": "cli", "timestamp": _iso(seconds_ago), "message": {"stop_reason": stop}}
+    path.write_text(json.dumps(line) + "\n")
+
+
+def test_a_finished_agent_stops_counting(tmp_path: Path) -> None:
+    # It kept "working in the Mac terminal" up for 2 minutes.
+    _record(tmp_path / "sessions", "s1")
+    transcript = tmp_path / "proj" / "s1.jsonl"
+    _append(transcript, "cli", seconds_ago=60)
+    agent = transcript.parent / "s1" / "subagents" / "agent-a.jsonl"
+    watch = TerminalWatch(tmp_path / "sessions", own_pid=1)
+    for seconds, stop, agents in ((30, "end_turn", 0), (1, "end_turn", 1), (30, "tool_use", 1)):
+        _agent_line(agent, seconds, stop)
+        state = watch.state("s1", transcript)
+        assert state is not None and state.agents == agents and state.active is bool(agents)
+
+
+def test_a_silent_agent_counts_while_the_tab_waits_for_it(tmp_path: Path) -> None:
+    _record(tmp_path / "sessions", "s1")
+    transcript = tmp_path / "proj" / "s1.jsonl"
+    _agent_line(transcript.parent / "s1" / "subagents" / "agent-a.jsonl", 600, "tool_use")
+    watch = TerminalWatch(tmp_path / "sessions", own_pid=1)
+    for pending, agents in ((0, 0), (1, 1)):
+        line = {"type": "system", "subtype": "turn_duration", "entrypoint": "cli", "timestamp": _iso(500),
+                "pendingBackgroundAgentCount": pending}
+        transcript.write_text(json.dumps(line) + "\n")
+        state = watch.state("s1", transcript)
+        assert state is not None and state.agents == agents
 
 
 def test_agents_keep_the_longer_window(tmp_path: Path) -> None:
@@ -218,7 +285,7 @@ def test_a_busy_terminal_queues_the_phone_message(client: TestClient, terminal, 
 
     status = client.get("/sessions/sess-1/resume/status").json()
     assert status["queue_count"] == 1
-    assert status["terminal"] == {"open": True, "busy": True, "active": True, "agents": 0}
+    assert status["terminal"] == {"open": True, "busy": True, "active": True, "agents": 0, "waiting": False}
     assert _wait(lambda: client.get("/sessions/sess-1/resume/status").json()["held"] == "terminal")
 
     terminal("idle")  # the terminal finishes; the queue runs the message
@@ -296,7 +363,7 @@ def test_the_default_cap_is_three() -> None:
 
 def test_cards_show_the_terminal(client: TestClient, terminal) -> None:  # noqa: F811
     card = client.get("/sessions").json()["sessions"][0]
-    assert card["terminal"] == {"open": True, "busy": True, "active": True, "agents": 0}
+    assert card["terminal"] == {"open": True, "busy": True, "active": True, "agents": 0, "waiting": False}
 
 
 def test_cards_without_a_terminal_say_none(client: TestClient) -> None:  # noqa: F811

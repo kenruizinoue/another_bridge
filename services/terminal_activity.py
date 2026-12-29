@@ -13,11 +13,12 @@ phone copy restarted the terminal's reviewer agents a second time.
 This module answers one question for the router: is another live copy of
 the session working right now? It counts as working when its status is
 "busy", when its own lines (matched by its ``entrypoint``) changed within
-``line_seconds``, or when its agents' transcripts changed within
-``active_seconds``. "busy" alone is not enough: a terminal whose turn
+``line_seconds``, or when an agent of it that hasn't given its
+final answer wrote within ``active_seconds``. "busy" alone is not enough: a terminal whose turn
 ended stays "idle" while its background agents keep running. Its own
 lines get the short window only, so a quick terminal turn (a /compact)
-holds the phone for seconds, not minutes. The bridge's own ``claude`` children never count.
+holds the phone for seconds, not minutes, and none at all once Claude Code
+has written its end-of-turn line (``turn_duration``). The bridge's own ``claude`` children never count.
 
 Anything unreadable fails open (no state), so a format change in Claude
 Code degrades to the old behavior instead of a queue that never drains.
@@ -48,6 +49,14 @@ log = structlog.get_logger()
 # copy's newest line. Big sessions are hundreds of MB; the tail is enough.
 TAIL_BYTES = 256 * 1024
 
+# An agent that wrote its final answer counts this much longer, for the
+# moment before the tab picks the answer up and turns busy.
+AGENT_DONE_SECONDS = 5
+# An unfinished agent can be silent for long (one slow command). When the
+# tab's end-of-turn line says agents are pending, it counts this long; not
+# forever, because an agent Ken stopped never writes an end.
+AGENT_SILENT_SECONDS = 30 * 60
+
 
 @dataclass(frozen=True)
 class TerminalState:
@@ -58,9 +67,13 @@ class TerminalState:
     busy: bool  # its status file says "busy" (mid-turn)
     active: bool  # busy, or its lines or agents changed within the window
     agents: int  # its agent transcripts that changed within the window
+    waiting: bool = False  # it shows a question or a permission prompt
 
     def as_dict(self) -> dict:
-        return {"open": True, "busy": self.busy, "active": self.active, "agents": self.agents}
+        return {
+            "open": True, "busy": self.busy, "active": self.active, "agents": self.agents,
+            "waiting": self.waiting,
+        }
 
 
 def _pid_alive(pid: int) -> bool:
@@ -115,8 +128,8 @@ def _tail_lines(path: Path, max_bytes: int = TAIL_BYTES) -> list[str]:
     return lines[1:] if start > 0 else lines  # the first may be cut
 
 
-def _newest_line_time(path: Path, entrypoint: str) -> Optional[float]:
-    """Timestamp of the newest line ``entrypoint`` wrote to ``path``."""
+def _newest_line(path: Path, entrypoint: str) -> Optional[tuple[float, dict]]:
+    """(timestamp, line) of the newest line ``entrypoint`` wrote to ``path``."""
     for raw in reversed(_tail_lines(path)):
         try:
             event = json.loads(raw)
@@ -125,8 +138,23 @@ def _newest_line_time(path: Path, entrypoint: str) -> Optional[float]:
         if isinstance(event, dict) and event.get("entrypoint") == entrypoint:
             stamp = _epoch(event.get("timestamp"))
             if stamp is not None:
-                return stamp
+                return stamp, event
     return None
+
+
+def _ends_turn(event: dict) -> bool:
+    """Claude Code writes this line once a reply is completely done."""
+    return event.get("type") == "system" and event.get("subtype") == "turn_duration"
+
+
+def _agent_done(event: dict) -> bool:
+    """An agent's last line once it gave its final answer."""
+    message = event.get("message")
+    return (
+        event.get("type") == "assistant"
+        and isinstance(message, dict)
+        and message.get("stop_reason") == "end_turn"
+    )
 
 
 class TerminalWatch:
@@ -193,20 +221,31 @@ class TerminalWatch:
             recent = False
             agents = 0
             if transcript is not None:
-                newest = _newest_line_time(transcript, entrypoint)
-                recent = newest is not None and now - newest <= self.line_seconds
-                agents = self._active_agents(transcript, entrypoint, now)
+                newest = _newest_line(transcript, entrypoint)
+                recent = (
+                    newest is not None
+                    and now - newest[0] <= self.line_seconds
+                    and not _ends_turn(newest[1])
+                )
+                pending = bool(
+                    newest and _ends_turn(newest[1]) and newest[1].get("pendingBackgroundAgentCount")
+                )
+                agents = self._active_agents(transcript, entrypoint, now, pending)
             return TerminalState(
                 pid=int(rec["pid"]), entrypoint=entrypoint, busy=busy,
                 active=busy or recent or agents > 0, agents=agents,
+                waiting=rec.get("status") == "waiting",
             )
         except Exception as err:  # fail open, never break a send
             self._warn(err)
             return None
 
-    def _active_agents(self, transcript: Path, entrypoint: str, now: float) -> int:
-        """Agent transcripts the other copy changed within the window. An
-        agent's lines carry the entrypoint of the process running it."""
+    def _active_agents(self, transcript: Path, entrypoint: str, now: float, pending: bool = False) -> int:
+        """The other copy's agents still at work: changed within the window
+        and not finished. ``pending``: the tab said it waits for agents, so
+        a silent one counts longer. An agent's lines carry the entrypoint of
+        the process running it."""
+        window = max(self.active_seconds, AGENT_SILENT_SECONDS) if pending else self.active_seconds
         folder = transcript.parent / transcript.stem / "subagents"
         count = 0
         try:
@@ -215,12 +254,14 @@ class TerminalWatch:
             return 0
         for f in candidates:
             try:
-                if now - f.stat().st_mtime > self.active_seconds:
+                if now - f.stat().st_mtime > window:
                     continue
             except OSError:
                 continue
-            newest = _newest_line_time(f, entrypoint)
-            if newest is not None and now - newest <= self.active_seconds:
+            newest = _newest_line(f, entrypoint)
+            if newest is None:
+                continue
+            if now - newest[0] <= (AGENT_DONE_SECONDS if _agent_done(newest[1]) else window):
                 count += 1
         return count
 

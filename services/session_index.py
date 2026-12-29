@@ -227,7 +227,9 @@ class _CardFold:
             self.last_message_at = _event_time(event) or self.last_message_at
             self.message_count += 1
             msg = event.get("message")
-            if isinstance(msg, dict) and msg.get("model"):
+            # "<synthetic>" marks a line Claude Code wrote itself (an API
+            # error, a stopped turn): not a model a resume can run on.
+            if isinstance(msg, dict) and msg.get("model") and not str(msg["model"]).startswith("<"):
                 self.model = msg["model"]
 
     def card(self, path: Path, stat: os.stat_result) -> Optional[SessionCard]:

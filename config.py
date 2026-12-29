@@ -94,7 +94,8 @@ class Settings(BaseSettings):
     # in a terminal tab: its status is busy, or its lines or its agents
     # changed within this many seconds.
     another_bridge_terminal_active_seconds: int = Field(default=120, ge=10)
-    # A tab whose turn ended (status idle) still counts as working this many
+    # An idle tab whose last line isn't Claude Code's end-of-turn mark
+    # (turn_duration) still counts as working this many
     # seconds after its own last line, to bridge the gap before a finished
     # agent's notice starts its next turn. Its agents use the longer window
     # above. 120 s here made every chat Ken had just touched in a terminal
@@ -136,8 +137,9 @@ class Settings(BaseSettings):
     # (CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS, checked in Claude Code 2.1.330);
     # on 2026-11-23 that cut a reel builder agent a phone turn had started.
     # Phone turns get this limit instead, and the bridge ends a turn still
-    # alive this long after its last reply (ticket 34).
-    another_bridge_background_wait_seconds: int = Field(default=3 * 60 * 60, ge=60)
+    # alive this long after its last reply (ticket 34). 8 hours since
+    # ticket 37 (2026-12-10): a reel's voicing alone can take 2 hours.
+    another_bridge_background_wait_seconds: int = Field(default=8 * 60 * 60, ge=60)
     # Where a session deleted from the phone goes (ticket 28): it is moved
     # here, not erased, so a mistake can be undone by moving it back.
     # Empty means ~/.another_coder/trash/sessions.
@@ -184,7 +186,14 @@ class Settings(BaseSettings):
     # Model for mobile resume/stream ONLY — kept separate from CLAUDE_MODEL
     # (the platform bridge's model) so continuing a session from the phone
     # can use a stronger model without changing the webhook pipeline.
-    another_coder_resume_model: str = "claude-opus-5-5"
+    another_coder_resume_model: str = "claude-opus-5-6"
+
+    # The models the phone's picker offers (ticket 39), comma-separated full
+    # ids, in order. Full ids, not aliases, so a pick can be matched with
+    # the model the transcript records.
+    another_bridge_phone_models: str = (
+        "claude-opus-5-6,claude-opus-5-5,claude-fable-5-2,claude-sonnet-5-5,claude-haiku-5-5"
+    )
 
     # OpenAI-compatible speech endpoint the /tts route proxies for the
     # mobile client's high-quality voice option. Defaults to the local
@@ -310,6 +319,9 @@ ANOTHER_BRIDGE_CLAUDE_SESSIONS_DIR: Path = (
 
 ANOTHER_CODER_RESUME_TIMEOUT_SECONDS: int = settings.another_coder_resume_timeout_seconds
 ANOTHER_CODER_RESUME_MODEL: str = settings.another_coder_resume_model
+ANOTHER_BRIDGE_PHONE_MODELS: list[str] = [
+    m.strip() for m in settings.another_bridge_phone_models.split(",") if m.strip()
+]
 ANOTHER_CODER_TTS_URL: str = settings.another_coder_tts_url.strip()
 ANOTHER_CODER_TTS_VOICE: str = settings.another_coder_tts_voice
 ANOTHER_CODER_TTS_TIMEOUT_SECONDS: int = settings.another_coder_tts_timeout_seconds

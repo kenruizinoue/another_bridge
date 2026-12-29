@@ -425,6 +425,15 @@ def groups_listening(groups: list[int], run=None) -> bool:
     return bool(r.stdout.split())
 
 
+def only_servers(groups: list[int]) -> bool:
+    """True when every group in ``groups`` is a server. A render beside
+    its vite server is still a job that ends by itself, so the turn waits
+    for it; once only the server is left, the turn can end (ticket 37)."""
+    if not groups:
+        return False
+    return all(groups_listening([g]) for g in groups)
+
+
 def end_groups(groups: list[int]) -> None:
     """SIGTERM each process group; missing ones are skipped."""
     import os
