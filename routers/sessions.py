@@ -47,7 +47,7 @@ from config import (
     ANOTHER_CODER_RESUME_TIMEOUT_SECONDS,
 )
 from jobs import job_manager
-from services import claude_runner, live_runs, mac_terminal, process_view, resume_listing, synced_tab, terminal_activity, turn_input
+from services import auto_answer, claude_runner, live_runs, mac_terminal, process_view, resume_listing, synced_tab, terminal_activity, turn_input
 from services.rate_limiter import limiter
 from services.session_index import _assistant_blocks, session_index
 
@@ -1514,6 +1514,7 @@ def _resume_status(session_id: str) -> dict[str, Any]:
     with _queue_guard:
         held = _holds.get(session_id) if queued else None
     state = _terminal(session_id)
+    asked = synced_tab.question(session_id)
     return {
         "running": started is not None,
         "started_at": started,
@@ -1541,6 +1542,10 @@ def _resume_status(session_id: str) -> dict[str, Any]:
         # question there. Its presence also tells the app that this bridge
         # knows Synced mode.
         "synced": {"screen": synced_tab.screen_of(session_id) if held in ("trust", "question") else None},
+        # Ticket 41: what the Mac tab asks right now, with its choices.
+        "question": asked.as_dict() if asked else None,
+        # Ticket 42: automatic mode, and the last answers it gave.
+        "auto": _auto_status(session_id),
     }
 
 
@@ -1651,6 +1656,120 @@ def _stop_phone_turn(session_id: str) -> dict[str, Any]:
             _paused.add(session_id)
     log.info("resume.stopped", session_id=session_id, paused=paused)
     return {"ok": True, "session_id": session_id, "stopped": stopped, "paused": paused and stopped}
+
+
+# ── Automatic mode (ticket 42) ────────────────────────────────────────
+# Sessions whose Mac tab gets its questions answered by services/auto_answer.
+# In memory on purpose: a restart turns it off, so it never outlives what
+# Ken remembers turning on.
+_auto_on: set[str] = set()
+_auto_workers: set[str] = set()
+_auto_answers: dict[str, list[dict]] = {}
+_auto_guard = threading.Lock()
+AUTO_POLL_SECONDS = 2.0
+AUTO_GRACE_SECONDS = 4.0  # Ken, at the Mac or on the phone, can answer first
+AUTO_REPEATS = 3  # the same question this often is a loop: leave it to Ken
+AUTO_KEPT = 20
+
+
+def _auto_status(session_id: str) -> dict[str, Any]:
+    with _auto_guard:
+        return {"on": session_id in _auto_on, "answers": list(_auto_answers.get(session_id, ()))}
+
+
+def _auto_loop(session_id: str, cwd: str) -> None:
+    seen: tuple[str, float] | None = None  # the question on screen, and since when
+    given: dict[str, int] = {}
+    while True:
+        with _auto_guard:
+            if session_id not in _auto_on:
+                _auto_workers.discard(session_id)
+                return
+        try:
+            asked = synced_tab.question(session_id)
+            if asked is None:
+                seen = None
+            elif seen is None or seen[0] != asked.id:
+                seen = (asked.id, time.monotonic())
+            elif time.monotonic() - seen[1] >= AUTO_GRACE_SECONDS and given.get(asked.id, 0) < AUTO_REPEATS:
+                _auto_give(session_id, cwd, asked, given)
+                seen = None
+        except Exception as err:  # never kill the worker
+            log.error("auto.failed", session_id=session_id, error=str(err)[:300])
+        time.sleep(AUTO_POLL_SECONDS)
+
+
+def _auto_give(session_id: str, cwd: str, asked: Any, given: dict[str, int]) -> None:
+    decision = auto_answer.decide(asked)
+    if decision is None or session_id not in _auto_on:
+        return
+    given[asked.id] = given.get(asked.id, 0) + 1
+    try:
+        synced_tab.answer(session_id, asked.id, decision.choice, decision.text)
+    except synced_tab.AnswerError as err:
+        log.info("auto.not_given", session_id=session_id, error=str(err))
+        return
+    with _auto_guard:
+        kept = _auto_answers.setdefault(session_id, [])
+        kept.append({
+            "at": time.time(), "asked": asked.text[:600],
+            "choice": decision.text or asked.options[decision.choice].label, "refused": bool(decision.then),
+        })
+        del kept[:-AUTO_KEPT]
+    log.info("auto.answered", session_id=session_id, choice=decision.choice, refused=bool(decision.then))
+    if decision.then:
+        _enqueue(session_id, cwd, decision.then, [], decision.then, synced=True)
+
+
+class AutoRequest(BaseModel):
+    on: bool
+
+
+@router.post("/sessions/{session_id}/auto")
+@limiter.limit(ANOTHER_CODER_RATE_LIMIT_SESSIONS)
+def set_auto(request: Request, session_id: str, body: AutoRequest) -> dict[str, Any]:
+    """Turn automatic mode on or off for one session: its Mac tab's
+    questions are answered without Ken (services/auto_answer has the
+    rules). Off by default. 404 unknown id."""
+    card = session_index.get_card(session_id)
+    if card is None:
+        raise HTTPException(status_code=404, detail=f"session not found: {session_id}")
+    with _auto_guard:
+        (_auto_on.add if body.on else _auto_on.discard)(session_id)
+        start = body.on and session_id not in _auto_workers
+        if start:
+            _auto_workers.add(session_id)
+    log.info("auto.set", session_id=session_id, on=body.on)
+    if start:
+        threading.Thread(target=_auto_loop, args=(session_id, card.get("cwd") or ""), daemon=True).start()
+    return _auto_status(session_id)
+
+
+class AnswerRequest(BaseModel):
+    question_id: str = Field(min_length=1, max_length=64)
+    choice: int = Field(ge=0, le=99)  # position in the question's options
+    text: str = Field(default="", max_length=2000)  # for a typed option
+
+
+@router.post("/sessions/{session_id}/answer")
+@limiter.limit(ANOTHER_CODER_RATE_LIMIT_SESSIONS)
+def answer_question(request: Request, session_id: str, body: AnswerRequest) -> dict[str, Any]:
+    """Answer what Claude asks in the session's Mac tab (ticket 41): a
+    folder to trust, a permission, or a question with choices. The choice
+    is one of ``question.options`` in ``/resume/status``.
+
+    409 when the question is no longer the one the phone showed (nothing
+    is pressed), 422 for a choice that isn't there or an empty typed
+    answer, 502 when the tab could not be driven. 404 unknown id."""
+    if session_index.get_card(session_id) is None:
+        raise HTTPException(status_code=404, detail=f"session not found: {session_id}")
+    try:
+        synced_tab.answer(session_id, body.question_id, body.choice, body.text)
+    except synced_tab.AnswerError as err:
+        raise HTTPException(status_code=409 if err.stale else 422, detail=str(err))
+    except mac_terminal.OpenError as err:
+        raise HTTPException(status_code=502, detail=str(err))
+    return {"ok": True, "session_id": session_id}
 
 
 class StopSessionRequest(BaseModel):
@@ -1968,6 +2087,7 @@ def _open_when_free(session_id: str, command: str, app: str) -> None:
             return
         try:
             mac_terminal.open_tab(command, app)
+            synced_tab.note_opened(session_id)
             log.info("open_on_mac.opened", session_id=session_id, app=app, waited=True)
         except mac_terminal.OpenError as err:
             log.error("open_on_mac.failed", session_id=session_id, app=app, error=str(err))
@@ -2021,6 +2141,7 @@ def open_on_mac(request: Request, session_id: str) -> dict[str, Any]:
     except mac_terminal.OpenError as err:
         log.error("open_on_mac.failed", session_id=session_id, app=app, error=str(err))
         raise HTTPException(status_code=502, detail=str(err))
+    synced_tab.note_opened(session_id)
     log.info("open_on_mac.opened", session_id=session_id, app=app, waited=False)
     return {"ok": True, "status": "opened", "app": app}
 

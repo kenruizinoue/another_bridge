@@ -8,6 +8,19 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Automatic mode (ticket 42), off for every chat and off again after a
+  restart. `POST /sessions/{id}/auto` turns it on: questions in the
+  session's Mac tab are answered after 4 seconds (`services/auto_answer.py`).
+  Permissions get a one-time Yes, Claude's questions the recommended choice
+  or "you decide". Commands that could wipe files or a disk get a No, and
+  Claude is told to find a safer way. Money and sign-in stay with Ken.
+  `/resume/status` carries `auto` with the last 20 answers. App 1.19.0.
+- The phone can answer what a Mac tab asks (ticket 41). `/resume/status`
+  carries `question` (its text and choices, read from the tab's screen) and
+  `POST /sessions/{id}/answer` picks one: it moves to the choice, checks on
+  the screen that it got there, then presses Enter. It answers 409 and
+  presses nothing when the question changed since the phone showed it. App
+  1.18.0.
 - Synced mode (ticket 40): `synced: true` on `/sessions/{id}/resume/queue`
   types the message into the session's own iTerm2 tab instead of running a
   phone turn. It waits while Claude works or asks something there, never

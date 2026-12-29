@@ -186,6 +186,7 @@ def _trash_in_tmp(tmp_path, monkeypatch):
 @pytest.fixture(autouse=True)
 def _no_real_typing(monkeypatch):
     """No test types into, or reads, a real iTerm2 tab (ticket 40)."""
+    from routers import sessions as sessions_router
     from services import mac_terminal, synced_tab
 
     def refuse(*_args, **_kwargs):
@@ -193,5 +194,7 @@ def _no_real_typing(monkeypatch):
 
     monkeypatch.setattr(mac_terminal, "_osascript", refuse)
     yield
-    for state in (synced_tab._opened, synced_tab._reloaded, synced_tab._reloading, synced_tab._drafts, synced_tab._screens):
+    for state in (synced_tab._opened, synced_tab._reloaded, synced_tab._reloading, synced_tab._drafts, synced_tab._screens,
+                  synced_tab._awaited, synced_tab._asked,
+                  sessions_router._auto_on, sessions_router._auto_answers):
         state.clear()

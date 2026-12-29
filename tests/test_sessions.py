@@ -496,7 +496,7 @@ class TestResume:
             "steers": [],
             "paused": False,
             "model": {"current": {"id": "claude-opus-5-6", "label": "Opus 5.6"}, "next": None},
-            "synced": {"screen": None},
+            "synced": {"screen": None}, "question": None, "auto": {"on": False, "answers": []},
         }
         assert sessions_router._try_start_resume("sess-1") is True
         try:

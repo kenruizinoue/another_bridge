@@ -7,9 +7,10 @@ second or so while the first one says "wait":
 1. ``prepare`` returns a ``Ready`` tab, or the reason the message waits:
 
    - ``opening``: the session had no tab, so one is being opened.
-   - ``trust``: the new tab asks "Trust this folder?". Only Ken answers
-     it, at the Mac; nothing is ever typed there.
+   - ``trust``: the new tab asks "Trust this folder?".
    - ``question``: Claude, or Claude Code itself, waits for an answer there.
+     Only Ken answers either one, at the Mac or with a tap on the phone
+     (``question`` and ``answer`` below); a message is never typed there.
    - ``tab_busy``: Claude is working there. ``force`` types anyway, and
      Claude Code queues the message, as at the keyboard.
    - ``background``: the tab must be reloaded (below) but a job it started
@@ -42,7 +43,8 @@ from typing import Callable, Iterator, Optional
 
 import structlog
 
-from services import mac_terminal, process_view, terminal_activity
+from services import mac_terminal, process_view, tab_question, terminal_activity
+from services.tab_question import TRUST_QUESTION, Question
 
 log = structlog.get_logger()
 
@@ -59,11 +61,14 @@ POLL_SECONDS = 0.3
 STALE_TAIL_BYTES = 4 * 1024 * 1024
 
 ENTER, NEWLINE, ERASE = "\r", "\n", "\x7f"
+UP, DOWN = "\x1b[A", "\x1b[B"
+# A new tab may ask something before Claude Code records it; look for that
+# this long after the bridge opened it.
+STARTUP_SECONDS = 30 * 60
+QUESTION_CACHE_SECONDS = 1.5  # reading a screen takes a moment, and phones poll
 
 # These end or leave the chat in the tab, and the phone would lose it.
 LEAVING_COMMANDS = frozenset({"/clear", "/new", "/reset", "/exit", "/quit", "/resume", "/continue"})
-
-TRUST_QUESTION = "Trust this folder?"
 
 # Everything a terminal would act on instead of writing, Escape above all.
 _CONTROL = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
@@ -82,6 +87,8 @@ _reloaded: dict[tuple[str, int], float] = {}  # (session, pid) -> last reload
 _reloading: dict[str, int] = {}  # session -> pid whose reload didn't finish
 _drafts: dict[str, str] = {}  # tty -> text known to be Ken's draft
 _screens: dict[str, str] = {}  # session -> what a waiting tab shows
+_awaited: dict[str, float] = {}  # session -> when a tab for it was opened
+_asked: dict[str, tuple[float, Optional[Question]]] = {}  # session -> (read at, question)
 
 
 # ── Text ──────────────────────────────────────────────────────────────
@@ -316,6 +323,115 @@ def _hold(session_id: str, reason: str, screen: Optional[str] = None) -> str:
     return reason
 
 
+def note_opened(session_id: str) -> None:
+    """The bridge opened a tab for the session, so its first questions
+    (before Claude Code records the process) are looked for."""
+    _awaited[session_id] = time.time()
+
+
+def _asking_tty(session_id: str) -> Optional[str]:
+    """The tab of the session when it may be showing a question."""
+    rec = _record(session_id)
+    if rec is not None:
+        _awaited.pop(session_id, None)
+        return mac_terminal.tty_of(int(rec["pid"])) if rec.get("status") == "waiting" else None
+    pid = _reloading.get(session_id)
+    if pid is not None:
+        return mac_terminal.tty_of(pid)
+    if time.time() - _awaited.get(session_id, 0.0) < STARTUP_SECONDS:
+        return _starting_tty(session_id)
+    return None
+
+
+def _read_question(session_id: str, tty: str) -> Optional[Question]:
+    screen = mac_terminal.read_screen(tty)
+    asked = tab_question.parse(screen) if screen else None
+    if asked is None and screen and _record(session_id) is not None:
+        # Claude waits, but on something this can't read: text only.
+        asked = Question(text=question_part(screen))
+    _asked[session_id] = (time.monotonic(), asked)
+    return asked
+
+
+def question(session_id: str) -> Optional[Question]:
+    """What the session's tab asks right now, for the phone. None when it
+    asks nothing, or the tab can't be read."""
+    try:
+        tty = _asking_tty(session_id)
+        if tty is None:
+            _asked.pop(session_id, None)
+            return None
+        seen = _asked.get(session_id)
+        if seen and time.monotonic() - seen[0] < QUESTION_CACHE_SECONDS:
+            return seen[1]
+        return _read_question(session_id, tty)
+    except mac_terminal.OpenError as err:
+        log.warning("question.unreadable", session_id=session_id, error=str(err)[:200])
+        return None
+
+
+class AnswerError(Exception):
+    """The answer was not given. ``stale``: the question changed or is gone."""
+
+    def __init__(self, message: str, stale: bool = False) -> None:
+        super().__init__(message)
+        self.stale = stale
+
+
+def _until_question(tty: str, good: Callable[[Optional[Question]], bool], seconds: float) -> Optional[Question]:
+    deadline = time.monotonic() + seconds
+    while True:
+        screen = mac_terminal.read_screen(tty)
+        asked = tab_question.parse(screen) if screen else None
+        if good(asked) or time.monotonic() >= deadline:
+            return asked
+        time.sleep(POLL_SECONDS)
+
+
+def answer(session_id: str, question_id: str, choice: int, text: str = "") -> None:
+    """Give Ken's tap to the question in the tab: move to the choice, check
+    on the screen that it is the current one, then press Enter. Nothing is
+    pressed when the question isn't the one Ken saw."""
+    with _guard:
+        tty = _asking_tty(session_id)
+        asked = _until_question(tty, lambda q: q is not None and q.id == question_id, 1.0) if tty else None
+        if tty is None or asked is None or asked.id != question_id:
+            _asked.pop(session_id, None)
+            raise AnswerError("the question in the Mac tab changed, look at it again", stale=True)
+        if not 0 <= choice < len(asked.options):
+            raise AnswerError("that is not one of the choices")
+        option = asked.options[choice]
+        words = _flat(typeable(text)) if option.typed else ""
+        if option.typed and not words:
+            raise AnswerError("write the answer first")
+
+        steps = choice - asked.cursor
+        if steps:
+            mac_terminal.type_pieces(tty, [DOWN if steps > 0 else UP] * abs(steps))
+            now = _until_question(
+                tty, lambda q: q is not None and q.id == question_id and q.cursor == choice, SCREEN_SECONDS
+            )
+            if now is None or now.id != question_id or now.cursor != choice:
+                raise AnswerError("the Mac tab did not move to that choice, so nothing was pressed")
+        if words:
+            mac_terminal.type_pieces(tty, pieces_of(words))
+            start = words[:20]
+            now = _until_question(
+                tty,
+                lambda q: q is not None and q.cursor == choice and q.options[q.cursor].label.startswith(start),
+                SCREEN_SECONDS,
+            )
+            if now is None or now.cursor != choice or not now.options[choice].label.startswith(start):
+                raise AnswerError("the answer did not show up in the Mac tab, so Enter was not pressed")
+        mac_terminal.type_pieces(tty, [ENTER])
+        # The screen shows it a moment later; without this the phone would
+        # still offer the old choices.
+        _until_question(tty, lambda q: q is None or q.id != question_id, SCREEN_SECONDS)
+        _asked.pop(session_id, None)
+        _opened[session_id] = time.time()  # a tab that is starting gets its time again
+        log.info("question.answered", session_id=session_id, trust=asked.trust, choice=choice, of=len(asked.options))
+
+
 def forget_open(session_id: str) -> None:
     """A new message, or Send now, may open a tab again."""
     _opened.pop(session_id, None)
@@ -345,13 +461,17 @@ def _prepare(
         tty = _starting_tty(session_id)
         if tty:
             screen = mac_terminal.read_screen(tty)
+            _awaited.setdefault(session_id, time.time())
             if screen and TRUST_QUESTION in screen_tail(screen):
                 return _hold(session_id, "trust", screen)
+            if screen and tab_question.parse(screen) is not None:
+                return _hold(session_id, "question", screen)
             return _hold(session_id, "opening")
         opened = _opened.get(session_id)
         if opened is None:
             open_tab()
             _opened[session_id] = time.time()
+            note_opened(session_id)
             log.info("synced.opened_tab", session_id=session_id)
             return _hold(session_id, "opening")
         return _hold(session_id, "opening" if time.time() - opened < OPEN_SECONDS else "no_tab")
