@@ -8,9 +8,16 @@ import contextlib
 import json
 import threading
 
+from services import phone_note
+
 
 def message_text(line: str) -> str:
-    """The text of a stream-json user line the bridge wrote."""
+    """Ken's words in a stream-json user line the bridge wrote."""
+    return phone_note.strip(raw_text(line))
+
+
+def raw_text(line: str) -> str:
+    """The same with the bridge's note to Claude still in it."""
     try:
         data = json.loads(line)
     except ValueError:

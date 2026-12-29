@@ -22,6 +22,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -38,6 +39,8 @@ TAIL_BYTES = 4 * 1024 * 1024
 MAX_TURNS = 30
 MAX_TURN_CHARS = 2000
 SKIP_PREFIXES = ("<command-", "Caveat:", "<local-command", "<task-notification>", "<system-reminder>")
+# The bridge's own instructions in a phone message (services/phone_note.py).
+PHONE_NOTE = re.compile(r"\s*<system-reminder>\n\[another_bridge\] .*?\n</system-reminder>", re.S)
 EXT = {"image/png": "png", "image/jpeg": "jpg", "image/jpg": "jpg", "image/webp": "webp", "image/gif": "gif"}
 
 HEADER = (
@@ -122,7 +125,7 @@ def phone_turns(transcript: Path, since: float) -> list[tuple[float, str, str, l
                     if src.get("type") == "base64" and src.get("data"):
                         images.append((src.get("media_type", "image/png"), src["data"]))
             text = " ".join(parts)
-        text = text.strip()
+        text = PHONE_NOTE.sub("", text).strip()
         if (not text and not images) or text.startswith(SKIP_PREFIXES):
             continue
         turns.append((stamp, "You" if d["type"] == "user" else "Claude", text, images))

@@ -47,7 +47,7 @@ from config import (
     ANOTHER_CODER_RESUME_TIMEOUT_SECONDS,
 )
 from jobs import job_manager
-from services import auto_answer, claude_runner, live_runs, mac_terminal, process_view, resume_listing, synced_tab, terminal_activity, turn_input
+from services import auto_answer, claude_runner, live_runs, mac_terminal, phone_note, process_view, resume_listing, synced_tab, terminal_activity, turn_input
 from services.rate_limiter import limiter
 from services.session_index import _assistant_blocks, session_index
 
@@ -249,18 +249,29 @@ SPOKEN_REPLY_NOTE = (
     "your final answer with one paragraph that begins with \"SPEECH: \", "
     "written to be heard: one to three short conversational sentences, under "
     "60 words, in the language Ken spoke, that give the answer or say what "
-    "you did and what comes next. Never put code, commands, formulas, file "
-    "paths, URLs, tables, version strings or lists of numbers in it; say "
-    "they are on screen instead. If you need a decision from Ken, end the "
+    "you did and what comes next. Say it the way "
+    "a person would in a call: leave out code, commands, formulas, file "
+    "paths, URLs, tables, version strings, long lists and small details, and "
+    "say they are on screen. Only when Ken explicitly asks to hear one of "
+    "them, say it in plain words (a formula as a sentence, not symbols), and "
+    "then the length limit doesn't apply. If you need a decision from Ken, end the "
     "spoken paragraph with that question. Then leave a blank line and write "
     "the full answer for the screen as usual. Write the SPEECH paragraph "
-    "once per reply, only in your final message, never in code blocks."
+    "once per reply, only in your final message, never in code blocks. Later "
+    "messages get one only when a note like this asks for it."
+)
+
+
+# Without it Claude copies the SPEECH paragraph of the replies before.
+TYPED_REPLY_NOTE = (
+    "Ken typed this one and reads the reply, so don't write a \"SPEECH:\" "
+    "paragraph, even if earlier replies in this chat have one."
 )
 
 
 def _spoken_note(spoken: bool) -> str:
     """The streamed-turn note, with the talk-mode part when asked."""
-    return f"{PHONE_TURN_NOTE} {SPOKEN_REPLY_NOTE}" if spoken else PHONE_TURN_NOTE
+    return f"{PHONE_TURN_NOTE} {SPOKEN_REPLY_NOTE if spoken else TYPED_REPLY_NOTE}"
 
 
 # Blocking turns (voice, and the older POST /resume): the request waits for
@@ -291,22 +302,28 @@ CONNECTORS_OFF_NOTE = (
 )
 
 
-def _phone_flags(note: str = PHONE_TURN_NOTE, connectors: bool = True) -> list[str]:
-    """Flags for every phone-driven turn, new or resumed."""
-    if not connectors:
-        # No --mcp-config with it, so no server loads at all.
-        return ["--strict-mcp-config"] + _phone_flags(f"{note} {CONNECTORS_OFF_NOTE}")
-    return ["--disallowed-tools", MAC_VOICE_TOOLS, "--append-system-prompt", note]
+def _phone_flags(connectors: bool = True) -> list[str]:
+    """Flags for every phone-driven turn, new or resumed. The bridge's
+    notes to Claude go in the message (services/phone_note), not here."""
+    # Without --mcp-config next to it, no server loads at all.
+    strict = [] if connectors else ["--strict-mcp-config"]
+    return [*strict, "--disallowed-tools", MAC_VOICE_TOOLS]
 
 
-def _resume_flags(session_id: str, note: str = PHONE_TURN_NOTE, connectors: bool = True) -> list[str]:
+def _streamed_message(message: str, spoken: bool = False, connectors: bool = True) -> str:
+    """Ken's words plus what Claude must know about a streamed phone turn."""
+    note = _spoken_note(spoken)
+    return phone_note.add(message, note if connectors else f"{note} {CONNECTORS_OFF_NOTE}")
+
+
+def _resume_flags(session_id: str, connectors: bool = True) -> list[str]:
     """Base flags for every mobile-driven resume."""
-    return ["--resume", session_id] + _phone_flags(note, connectors)
+    return ["--resume", session_id] + _phone_flags(connectors)
 
 
 def _voice_flags(session_id: str) -> list[str]:
     """Extra flags for a schema-guaranteed voice turn (a blocking one)."""
-    return _resume_flags(session_id, SHORT_TURN_NOTE) + ["--json-schema", VOICE_SPEECH_SCHEMA_JSON]
+    return _resume_flags(session_id) + ["--json-schema", VOICE_SPEECH_SCHEMA_JSON]
 
 
 def _voice_result(stdout: str) -> tuple[str, str | None]:
@@ -690,10 +707,10 @@ def _spawn_streaming(
     talk-mode note (ticket 38). Returns the subprocess context manager."""
     model = _turn_model(session_id)
     flags = ["--verbose", "--include-partial-messages", "--replay-user-messages"] + _resume_flags(
-        session_id, _spoken_note(spoken), connectors
+        session_id, connectors
     )
     args = claude_runner.build_claude_stdin_args(model=model, output_format="stream-json", extra_flags=flags)
-    return _open_turn(session_id, args, cwd, job_id, message, images)
+    return _open_turn(session_id, args, cwd, job_id, _streamed_message(message, spoken, connectors), images)
 
 
 def _spawn_new_session(
@@ -709,7 +726,7 @@ def _spawn_new_session(
     args = claude_runner.build_claude_stdin_args(
         model=model or ANOTHER_CODER_RESUME_MODEL, output_format="stream-json", extra_flags=flags
     )
-    return _open_turn(session_id, args, cwd, job_id, message, images)
+    return _open_turn(session_id, args, cwd, job_id, _streamed_message(message), images)
 
 
 def _resume_started_at(session_id: str) -> float | None:
@@ -953,11 +970,11 @@ def _run_queued_voice(session_id: str, cwd: str, item: dict, job_id: str) -> Non
         )
         claude_runner.run_blocking_stdin(
             args, cwd=cwd, timeout_seconds=ANOTHER_CODER_RESUME_TIMEOUT_SECONDS,
-            job_id=job_id, stdin_data=_stdin_message(item["message"], item["images"]),
+            job_id=job_id, stdin_data=_stdin_message(phone_note.add(item["message"], SHORT_TURN_NOTE), item["images"]),
         )
     else:
         args = claude_runner.build_claude_args(
-            prompt=item["message"], model=model, output_format="json",
+            prompt=phone_note.add(item["message"], SHORT_TURN_NOTE), model=model, output_format="json",
             extra_flags=_voice_flags(session_id),
         )
         claude_runner.run_blocking(
@@ -1162,16 +1179,16 @@ def resume_session(request: Request, session_id: str, body: ResumeRequest) -> di
                 model=model,
                 output_format="json" if body.voice else "stream-json",
                 extra_flags=_voice_flags(session_id) if body.voice
-                else ["--verbose"] + _resume_flags(session_id, SHORT_TURN_NOTE),
+                else ["--verbose"] + _resume_flags(session_id),
             )
             result = claude_runner.run_blocking_stdin(
                 args, cwd=cwd, timeout_seconds=ANOTHER_CODER_RESUME_TIMEOUT_SECONDS,
-                job_id=job.job_id, stdin_data=_stdin_message(message, body.images),
+                job_id=job.job_id, stdin_data=_stdin_message(phone_note.add(message, SHORT_TURN_NOTE), body.images),
             )
         else:
             args = claude_runner.build_claude_args(
-                prompt=message, model=model, output_format="json",
-                extra_flags=_voice_flags(session_id) if body.voice else _resume_flags(session_id, SHORT_TURN_NOTE),
+                prompt=phone_note.add(message, SHORT_TURN_NOTE), model=model, output_format="json",
+                extra_flags=_voice_flags(session_id) if body.voice else _resume_flags(session_id),
             )
             result = claude_runner.run_blocking(
                 args, cwd=cwd, timeout_seconds=ANOTHER_CODER_RESUME_TIMEOUT_SECONDS, job_id=job.job_id
@@ -1350,11 +1367,11 @@ def _voice_stream_response(
                     )
                     result = claude_runner.run_blocking_stdin(
                         args, cwd=cwd, timeout_seconds=ANOTHER_CODER_RESUME_TIMEOUT_SECONDS,
-                        job_id=job.job_id, stdin_data=_stdin_message(message, images),
+                        job_id=job.job_id, stdin_data=_stdin_message(phone_note.add(message, SHORT_TURN_NOTE), images),
                     )
                 else:
                     args = claude_runner.build_claude_args(
-                        prompt=message, model=model, output_format="json",
+                        prompt=phone_note.add(message, SHORT_TURN_NOTE), model=model, output_format="json",
                         extra_flags=_voice_flags(session_id),
                     )
                     result = claude_runner.run_blocking(

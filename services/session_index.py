@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Optional
 
 from config import CLAUDE_PROJECTS_DIR
+from services import phone_note
 from services.transcript_reader import TrackedTranscript
 
 # Turn lists kept in memory at once (most recently opened sessions).
@@ -128,15 +129,15 @@ def _first_text(content) -> Optional[str]:
     is either a string or a list of typed blocks. Returns None when the
     turn carries no real text (e.g. a pure tool_result echo)."""
     if isinstance(content, str):
-        return content
+        return phone_note.strip(content)
     if isinstance(content, list):
         parts = [
-            b.get("text", "")
+            phone_note.strip(b.get("text", ""))
             for b in content
             if isinstance(b, dict) and b.get("type") == "text" and b.get("text")
         ]
         if parts:
-            return "\n".join(parts)
+            return "\n".join(parts) or None
     return None
 
 

@@ -227,21 +227,24 @@ class TestPhoneTurnNote:
             _events("".join(r.iter_text()))
         assert len(spawned) == 2
         for call in spawned:
-            assert _flag(call["args"], "--append-system-prompt") == sessions_router.PHONE_TURN_NOTE
+            # In the message: Claude Code ignores a new system prompt when
+            # it resumes a chat.
+            assert "--append-system-prompt" not in call["args"]
+            assert sessions_router.PHONE_TURN_NOTE in fake_turns.raw_text(call["proc"].stdin.lines[0])
 
     def test_talk_mode_turns_ask_for_a_spoken_answer_first(self, client, spawned) -> None:
         # Ticket 38: the phone reads only the SPEECH paragraph aloud, so a
-        # talk-mode turn adds the spoken-reply note to the system prompt and
-        # leaves Ken's message as he said it.
+        # talk-mode turn adds the spoken-reply note under Ken's message.
         with client.stream(
             "POST", "/sessions/sess-1/resume/stream", json={"message": "how is it going", "spoken": True}
         ) as r:
             _events("".join(r.iter_text()))
-        note = _flag(spawned[0]["args"], "--append-system-prompt")
-        assert note == f"{sessions_router.PHONE_TURN_NOTE} {sessions_router.SPOKEN_REPLY_NOTE}"
+        sent = fake_turns.raw_text(spawned[0]["proc"].stdin.lines[0])
+        assert sent.startswith("how is it going\n\n<system-reminder>")
+        assert f"{sessions_router.PHONE_TURN_NOTE} {sessions_router.SPOKEN_REPLY_NOTE}" in sent
         spoken = sessions_router.SPOKEN_REPLY_NOTE
         assert '"SPEECH: "' in spoken and "under 60 words" in spoken and "code" in spoken
-        assert spawned[0]["proc"].stdin.texts()[0] == "how is it going"  # no suffix in his message
+        assert spawned[0]["proc"].stdin.texts()[0] == "how is it going"  # his words, the note aside
 
     def test_a_queued_talk_mode_message_keeps_the_note(self, client, spawned) -> None:
         r = client.post("/sessions/sess-1/resume/queue", json={"message": "and now?", "spoken": True})
@@ -249,7 +252,8 @@ class TestPhoneTurnNote:
         deadline = time.time() + 2
         while not spawned and time.time() < deadline:
             time.sleep(0.01)
-        assert _flag(spawned[0]["args"], "--append-system-prompt").endswith(sessions_router.SPOKEN_REPLY_NOTE)
+        spawned[0]["proc"].stdin.wait_first()
+        assert sessions_router.SPOKEN_REPLY_NOTE in fake_turns.raw_text(spawned[0]["proc"].stdin.lines[0])
 
     def test_blocking_and_voice_turns_carry_the_short_note(self, client, monkeypatch) -> None:
         calls = []
@@ -264,7 +268,8 @@ class TestPhoneTurnNote:
         client.post("/sessions/sess-1/resume", json={"message": "voice", "voice": True})
         assert len(calls) == 2
         for args in calls:
-            assert _flag(args, "--append-system-prompt") == sessions_router.SHORT_TURN_NOTE
+            assert "--append-system-prompt" not in args
+            assert any(sessions_router.SHORT_TURN_NOTE in a for a in args)
 
     def test_the_note_says_background_work_may_run_for_hours(self) -> None:
         note = sessions_router.PHONE_TURN_NOTE

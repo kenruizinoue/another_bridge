@@ -6,6 +6,17 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Claude ignored what the bridge tells it about a phone turn in every chat
+  that already existed: Claude Code records a chat's system prompt once and
+  resumes with that record, whatever `--append-system-prompt` says. So talk
+  mode got no spoken answer there, and long jobs, servers and connectors had
+  no rules. The notes now travel in the message (`services/phone_note.py`)
+  and are taken out wherever it is read back. Slash commands get none.
+- Talk mode's note asks for what a person would say in a call, and allows a
+  formula or code in plain words only when Ken asks to hear it.
+
 ### Added
 
 - Automatic mode (ticket 42), off for every chat and off again after a

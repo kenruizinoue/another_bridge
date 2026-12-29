@@ -465,9 +465,10 @@ class TestConnectors:
     def test_off_loads_no_servers_and_tells_claude(self) -> None:
         flags = sessions_router._resume_flags("s", connectors=False)
         assert "--strict-mcp-config" in flags and "--mcp-config" not in flags
-        assert "Connectors" in flags[flags.index("--append-system-prompt") + 1]
+        assert "Connectors" in sessions_router._streamed_message("hi", connectors=False)
 
     def test_on_is_as_before(self) -> None:
         flags = sessions_router._resume_flags("s")
         assert "--strict-mcp-config" not in flags
-        assert flags[flags.index("--append-system-prompt") + 1] == sessions_router.PHONE_TURN_NOTE
+        note = sessions_router._streamed_message("hi")
+        assert sessions_router.PHONE_TURN_NOTE in note and "Connectors" not in note
