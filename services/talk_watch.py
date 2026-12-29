@@ -41,7 +41,7 @@ KEEP_EVENTS = 50
 REPLY_CHARS = 6000
 INTERRUPTED = "[Request interrupted by user"
 
-_START = re.compile(r"^\s*(?:[⏺●]\s*)?SPEECH:\s*(.*)$")
+_START = re.compile(r"^\s*(?:[⏺●]\s*)?SPEECH( UPDATE)?:\s*(.*)$")
 _SPINNER = re.compile(r"^\s*[^\w\s]\s.*(?:…|\.\.\.)")
 _CHROME = re.compile(r"^\s*(?:─{10,}|❯|⎿)")
 
@@ -55,11 +55,12 @@ def _key(text: str) -> str:
     return re.sub(r"\W+", "", text).lower()[:60]
 
 
-def speeches(text: str) -> list[tuple[str, bool]]:
+def spoken(text: str) -> list[tuple[str, bool, bool]]:
     """The spoken paragraphs in a message or on a screen, each with whether
-    it is surely complete (something of the answer follows it)."""
+    it is surely complete (something follows it), and whether it is only an
+    update while Claude works (ticket 46), not the answer."""
     lines = text.replace("\xa0", " ").split("\n")
-    out: list[tuple[str, bool]] = []
+    out: list[tuple[str, bool, bool]] = []
     i, fence = 0, False
     while i < len(lines):
         if lines[i].strip().startswith("```"):
@@ -68,7 +69,7 @@ def speeches(text: str) -> list[tuple[str, bool]]:
         i += 1
         if not m:
             continue
-        words = [m.group(1)]
+        words = [m.group(2)]
         while i < len(lines) and lines[i].strip() and not _CHROME.match(lines[i]):
             words.append(lines[i])
             i += 1
@@ -76,8 +77,17 @@ def speeches(text: str) -> list[tuple[str, bool]]:
         done = bool(rest) and not _CHROME.match(rest) and not _SPINNER.match(rest)
         said = flat(" ".join(words))
         if said:
-            out.append((said, done))
+            out.append((said, done, bool(m.group(1))))
     return out
+
+
+def speeches(text: str) -> list[tuple[str, bool]]:
+    """The answers alone, without the updates."""
+    return [(said, done) for said, done, update in spoken(text) if not update]
+
+
+def _without_updates(text: str) -> str:
+    return re.sub(r"(?m)^SPEECH UPDATE:.*(?:\n.+)*\n*", "", text)
 
 
 def latest_part(screen: str, pending: int = 0) -> str:
@@ -130,6 +140,14 @@ class Talk:
         self.early = text
         self.push(text, self.delivered)
 
+    def on_update(self, text: str) -> None:
+        """Claude says what it is doing. Said at once, and the answer is
+        still to come: ``upto`` stays, so the phone keeps waiting."""
+        if self.cut or self.delivered <= self.answered or _key(text) in self.known:
+            return
+        self.known.add(_key(text))
+        self.push(text, self.answered)
+
     def on_line(self, event: dict) -> None:
         if event.get("isSidechain") or event.get("isMeta"):
             return
@@ -148,10 +166,10 @@ class Talk:
             if self.cut:
                 return
             text = _text(event)
-            if text.strip():
-                self.last_reply = text
-            for said, _ in speeches(text):
-                self._on_written(said)
+            if _without_updates(text).strip():
+                self.last_reply = _without_updates(text)
+            for said, _, update in spoken(text):
+                (self.on_update if update else self._on_written)(said)
         elif kind == "system" and event.get("subtype") == "turn_duration":
             self.ended()
 
@@ -224,8 +242,8 @@ def said(session_id: str, message: str, transcript: Callable[[], Optional[Path]]
                 fresh.offset = path.stat().st_size
                 # Older answers may still be on the screen.
                 for raw in terminal_activity._tail_lines(path):
-                    if '"assistant"' in raw and "SPEECH:" in raw:
-                        fresh.known |= {_key(s) for s, _ in speeches(_text(_load(raw)))}
+                    if '"assistant"' in raw and "SPEECH" in raw:
+                        fresh.known |= {_key(s) for s, _, _ in spoken(_text(_load(raw)))}
             if talk is not None:
                 fresh.known |= talk.known
             talk = _talks[session_id] = fresh
@@ -352,17 +370,16 @@ def _watch(session_id: str, transcript: Callable[[], Optional[Path]]) -> None:
 def _look(talk: Talk, tty: str, steady: tuple[str, float]) -> tuple[str, float]:
     """Read the screen once. Returns the words that may still grow."""
     screen = mac_terminal.read_screen(tty) or ""
-    found = speeches(latest_part(screen, len(talk.said) - talk.delivered))
-    if not found:
+    found = spoken(latest_part(screen, len(talk.said) - talk.delivered))
+    new = [p for p in found if _key(p[0]) not in talk.known]
+    if not new:
         return "", 0.0
-    text, done = found[-1]
-    if _key(text) in talk.known:
-        return "", 0.0
+    text, done, update = new[0]  # in the order he should hear them
     now = time.monotonic()
     if text != steady[0]:
         steady = (text, now)
     if done or (text[-1:] in ".!?" and now - steady[1] >= SETTLE_SECONDS):
         with _changed:
-            talk.on_screen(text)
+            (talk.on_update if update else talk.on_screen)(text)
             _changed.notify_all()
     return steady

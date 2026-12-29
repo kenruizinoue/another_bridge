@@ -8,6 +8,15 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `/messages` has a tool line where the conversation was compacted, with the
+  time and the tokens before and after (ticket 48). Older turns move up by
+  one per line, so the app reads its saved chats again. App 1.31.1.
+- `/resume/status` says when the Mac tab is compacting the chat, and for how
+  long (`terminal.compacting`, ticket 47). App 1.31.0.
+- In talk mode Claude says what it is about to do, and how it goes, while it
+  works (ticket 46): a "SPEECH UPDATE:" paragraph is spoken at once and the
+  phone goes on waiting for the answer. App 1.30.0 for Phone mode; Synced
+  needs no new app.
 - `GET /sessions/{id}/talk` (ticket 44) gives the spoken part of an answer
   as soon as it is on the Mac tab's screen, seconds before the message is
   complete (`services/talk_watch.py`). Each event says how many of Ken's
@@ -23,6 +32,9 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- The phone stops saying "working in the Mac terminal" as soon as a /compact,
+  another slash command or an Esc ends in the Mac tab (ticket 49). It used to
+  wait 20 s, because Claude Code writes no end-of-turn line for those.
 - Claude ignored what the bridge tells it about a phone turn in every chat
   that already existed: Claude Code records a chat's system prompt once and
   resumes with that record, whatever `--append-system-prompt` says. So talk

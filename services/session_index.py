@@ -393,6 +393,25 @@ def _assistant_blocks(content) -> tuple[Optional[str], list[ToolRef]]:
     return _unwrap_voice_json("\n".join(texts) if texts else None), tools
 
 
+def _compacted(event: dict) -> ToolRef:
+    """The line that says the chat was compacted, as the Mac tab shows it."""
+    meta = event.get("compactMetadata")
+    meta = meta if isinstance(meta, dict) else {}
+
+    def number(key: str) -> int:
+        value = meta.get(key)
+        return int(value) if isinstance(value, (int, float)) else 0
+
+    seconds = round(number("durationMs") / 1000)  # about 0 when prepared ahead
+    took = f"{seconds // 60}m {seconds % 60}s" if seconds >= 60 else f"{seconds}s"
+    before, after = number("preTokens"), number("postTokens")
+    return ToolRef(
+        "Compact",
+        "Conversation compacted" + (f" in {took}" if seconds else ""),
+        f"{round(before / 1000)}k to {round(after / 1000)}k tokens" if before and after else None,
+    )
+
+
 class _TurnsFold:
     """The renderable turn list (oldest to newest), one event at a time.
     Skips sidechains, tool-result echoes, command stubs, and thinking-only
@@ -414,6 +433,11 @@ class _TurnsFold:
         if event.get("isSidechain") or event.get("isMeta") or event.get("isCompactSummary"):
             return
         etype = event.get("type")
+        if etype == "system" and event.get("subtype") == "compact_boundary":
+            self.turns.append(
+                Turn(len(self.turns), event.get("uuid"), "tool", None, 1, [_compacted(event)], event.get("timestamp"))
+            )
+            return
         if etype not in ("user", "assistant"):
             return
         content = _message_content(event)

@@ -194,6 +194,10 @@ can turn into a command line option. After this pass:
 | 43 | Talk mode in Synced: the Mac tab's hook asks for the spoken answer | Done (2026-12-28) |
 | 44 | Talk mode in Synced: the spoken part is sent as soon as it is on the Mac's screen; messages added while Claude works | Done (2026-12-28) |
 | 45 | Stop from talk mode: wait for the tab to stop, no half sentence read | Done (2026-12-28) |
+| 46 | Talk mode: Claude speaks short updates while it works | Built (2026-12-29), to be tried on the phone |
+| 47 | Tell the phone when the Mac tab compacts the chat, and for how long | Built (2026-12-29), to be tried on the phone |
+| 48 | The chat keeps a line where the conversation was compacted | Built (2026-12-29), to be tried on the phone |
+| 49 | "Working in the Mac terminal" clears as soon as a /compact, a slash command or an Esc ends | Built (2026-12-29) |
 
 ## Phase 1: stop the cheap attacks
 

@@ -472,3 +472,37 @@ class TestConnectors:
         assert "--strict-mcp-config" not in flags
         note = sessions_router._streamed_message("hi")
         assert sessions_router.PHONE_TURN_NOTE in note and "Connectors" not in note
+
+
+# ── Compacting (ticket 47) ───────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("above", "expected"),
+    [
+        ("· Compacting conversation… (14s · ↓ 904 tokens)\n  ⎿  Tip: Continue in Desktop with /desktop", "14s"),
+        ("✻ Compacting conversation… (1m 4s · ↓ 3k tokens)", "1m 4s"),
+        ("✽ Compacting conversation…", ""),
+        ("✻ Orbiting… (20s · ↓ 1.9k tokens)", None),
+        ("⏺ Compacting conversation… (14s) is what it shows", None),
+        ("· Compacting conversation… (14s)\n" + "a reply\n" * 9, None),
+    ],
+)
+def test_compacting_is_read_right_above_the_box(above: str, expected) -> None:
+    assert synced_tab.compacting_part(f"⏺ old\n\n{above}\n\n{RULE}\n❯ \n{RULE}\n  esc") == expected
+
+
+def test_the_status_tells_the_phone_and_reads_the_screen_once(client, tab: FakeTab, monkeypatch) -> None:  # noqa: F811
+    synced_tab._compacting.clear()
+    reads = []
+    screen = f"· Compacting conversation… (14s · ↓ 904 tokens)\n\n{RULE}\n❯ \n{RULE}"
+    monkeypatch.setattr(mac_terminal, "read_screen", lambda tty: reads.append(tty) or screen)
+    tab.status = "busy"
+    tab.write_record()
+    for _ in range(2):
+        assert client.get("/sessions/sess-1/resume/status").json()["terminal"]["compacting"] == "14s"
+    assert len(reads) == 1
+    tab.status = "idle"
+    tab.write_record()
+    assert "compacting" not in client.get("/sessions/sess-1/resume/status").json()["terminal"]
+    synced_tab._compacting.clear()

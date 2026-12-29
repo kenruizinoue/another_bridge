@@ -18,7 +18,8 @@ final answer wrote within ``active_seconds``. "busy" alone is not enough: a term
 ended stays "idle" while its background agents keep running. Its own
 lines get the short window only, so a quick terminal turn (a /compact)
 holds the phone for seconds, not minutes, and none at all once Claude Code
-has written its end-of-turn line (``turn_duration``). The bridge's own ``claude`` children never count.
+has written the line that ends it: ``turn_duration`` after a reply, the
+output of a slash command, or the note that Ken pressed Esc. The bridge's own ``claude`` children never count.
 
 Anything unreadable fails open (no state), so a format change in Claude
 Code degrades to the old behavior instead of a queue that never drains.
@@ -33,7 +34,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import structlog
 
@@ -128,23 +129,49 @@ def _tail_lines(path: Path, max_bytes: int = TAIL_BYTES) -> list[str]:
     return lines[1:] if start > 0 else lines  # the first may be cut
 
 
-def _newest_line(path: Path, entrypoint: str) -> Optional[tuple[float, dict]]:
-    """(timestamp, line) of the newest line ``entrypoint`` wrote to ``path``."""
+def _newest_line(
+    path: Path, entrypoint: str, skip: Callable[[dict], bool] = lambda event: False
+) -> Optional[tuple[float, dict]]:
+    """(timestamp, line) of the newest line ``entrypoint`` wrote to ``path``,
+    leaving out those ``skip`` picks."""
     for raw in reversed(_tail_lines(path)):
         try:
             event = json.loads(raw)
         except ValueError:
             continue
-        if isinstance(event, dict) and event.get("entrypoint") == entrypoint:
+        if isinstance(event, dict) and event.get("entrypoint") == entrypoint and not skip(event):
             stamp = _epoch(event.get("timestamp"))
             if stamp is not None:
                 return stamp, event
     return None
 
 
+def _says_nothing(event: dict) -> bool:
+    """Lines that don't tell whether the tab works: the attachments written
+    after a /compact's last line, and the summary an idle tab writes for
+    when Ken comes back."""
+    return event.get("type") == "attachment" or event.get("subtype") == "away_summary"
+
+
+def _text(event: dict) -> str:
+    """The first text of a line, "" when it has none."""
+    message = event.get("message")
+    content = message.get("content") if isinstance(message, dict) else event.get("content")
+    if isinstance(content, list) and content and isinstance(content[0], dict):
+        content = content[0].get("text")
+    return content if isinstance(content, str) else ""
+
+
+# A slash command (/compact, /model) and an Esc get no turn_duration line.
+_ENDINGS = ("<local-command-stdout>", "<local-command-stderr>", "[Request interrupted by user")
+
+
 def _ends_turn(event: dict) -> bool:
-    """Claude Code writes this line once a reply is completely done."""
-    return event.get("type") == "system" and event.get("subtype") == "turn_duration"
+    """Claude Code writes such a line once the tab is completely done."""
+    if event.get("type") == "system" and event.get("subtype") == "turn_duration":
+        return True
+    is_command = event.get("type") == "system" and event.get("subtype") == "local_command"
+    return (event.get("type") == "user" or is_command) and _text(event).startswith(_ENDINGS)
 
 
 def _agent_done(event: dict) -> bool:
@@ -221,7 +248,7 @@ class TerminalWatch:
             recent = False
             agents = 0
             if transcript is not None:
-                newest = _newest_line(transcript, entrypoint)
+                newest = _newest_line(transcript, entrypoint, skip=_says_nothing)
                 recent = (
                     newest is not None
                     and now - newest[0] <= self.line_seconds

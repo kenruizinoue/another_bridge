@@ -130,6 +130,45 @@ def test_an_ended_turn_frees_the_phone_at_once(tmp_path: Path) -> None:
     assert state is not None and state.active
 
 
+def _line(path: Path, **event) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"entrypoint": "cli", "timestamp": _iso(), **event}) + "\n")
+
+
+def _user(content) -> dict:
+    return {"type": "user", "message": {"role": "user", "content": content}}
+
+
+@pytest.mark.parametrize("last", [
+    _user("<local-command-stdout>Compacted</local-command-stdout>"),
+    {"type": "system", "subtype": "local_command", "content": "<local-command-stdout>Set model</local-command-stdout>"},
+    _user([{"type": "text", "text": "[Request interrupted by user]"}]),
+])
+def test_a_finished_command_or_an_esc_frees_the_phone_at_once(tmp_path: Path, last: dict) -> None:
+    # Ticket 49: neither writes turn_duration, so the phone said "working in
+    # the Mac terminal" for 20 s after every /compact.
+    _record(tmp_path / "sessions", "s1")
+    transcript = tmp_path / "proj" / "s1.jsonl"
+    watch = TerminalWatch(tmp_path / "sessions", own_pid=1)
+    _line(transcript, **_user("<command-name>/compact</command-name>"))
+    assert watch.state("s1", transcript).active
+    _line(transcript, **last)
+    _line(transcript, type="attachment")  # /compact writes these after its end
+    assert not watch.state("s1", transcript).active
+    _line(transcript, **_user("next question"))
+    _line(transcript, type="attachment")
+    assert watch.state("s1", transcript).active
+
+
+def test_the_summary_of_an_idle_tab_is_not_work(tmp_path: Path) -> None:
+    _record(tmp_path / "sessions", "s1")
+    transcript = tmp_path / "proj" / "s1.jsonl"
+    _append(transcript, "cli", seconds_ago=300)
+    _line(transcript, type="system", subtype="away_summary", content="You were ...")
+    assert not TerminalWatch(tmp_path / "sessions", own_pid=1).state("s1", transcript).active
+
+
 def test_an_ended_turn_still_counts_while_busy_or_with_agents(tmp_path: Path) -> None:
     transcript = tmp_path / "proj" / "s1.jsonl"
     _append(transcript, "cli", seconds_ago=1)

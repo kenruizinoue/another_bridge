@@ -353,6 +353,40 @@ def _read_question(session_id: str, tty: str) -> Optional[Question]:
     return asked
 
 
+_COMPACTING = re.compile(r"^(?![⏺●❯])[^\w\s]\s+Compacting conversation(?:…|\.\.\.)\s*(?:\(([^·)]*))?")
+COMPACTING_SECONDS = 2.0  # one screen read serves this long
+_compacting: dict[str, tuple[float, Optional[str]]] = {}
+
+
+def compacting_part(screen: str) -> Optional[str]:
+    """How long the tab has been compacting the chat ("14s", or "" before
+    it says), None when it isn't. Only the lines right above the input box
+    count: the same words can be part of a reply."""
+    lines = [line.rstrip() for line in screen.replace("\xa0", " ").split("\n")]
+    rules = [i for i, line in enumerate(lines) if line.startswith("─" * 20)]
+    end = rules[-2] if len(rules) >= 2 else len(lines)
+    for line in [line for line in lines[:end] if line][-8:]:
+        found = _COMPACTING.match(line)
+        if found:
+            return (found.group(1) or "").strip()
+    return None
+
+
+def compacting(session_id: str, pid: int) -> Optional[str]:
+    """``compacting_part`` of the tab's screen now, None when unreadable."""
+    now = time.monotonic()
+    at, last = _compacting.get(session_id, (0.0, None))
+    if at and now - at < COMPACTING_SECONDS:
+        return last
+    try:
+        tty = mac_terminal.tty_of(pid)
+        found = compacting_part(mac_terminal.read_screen(tty) or "") if tty else None
+    except mac_terminal.OpenError:
+        found = None
+    _compacting[session_id] = (now, found)
+    return found
+
+
 def question(session_id: str) -> Optional[Question]:
     """What the session's tab asks right now, for the phone. None when it
     asks nothing, or the tab can't be read."""

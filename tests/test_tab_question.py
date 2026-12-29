@@ -212,7 +212,12 @@ def test_a_choice_that_is_not_there(client, menu: MenuTab) -> None:  # noqa: F81
 
 
 def test_a_working_tab_asks_nothing(client, tab: FakeTab, monkeypatch) -> None:  # noqa: F811
-    monkeypatch.setattr(mac_terminal, "read_screen", lambda tty, run=None: pytest.fail("no need to look"))
+    # Busy: its screen is read for the compacting line (ticket 47), but words
+    # that look like a question there are not one.
+    monkeypatch.setattr(
+        mac_terminal, "read_screen",
+        lambda tty, run=None: TRUST if tab.status == "busy" else pytest.fail("no need to look"),
+    )
     for status in ("busy", "idle"):
         tab.status = status
         tab.write_record()

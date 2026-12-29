@@ -258,6 +258,26 @@ class TestSessionMessages:
         assert texts == ["real"]
         assert idx.get_card("compact-1")["message_count"] == 2  # user + assistant, not the summary
 
+    def test_a_compaction_leaves_a_line_in_the_chat(self, tmp_path: Path) -> None:
+        def boundary(uuid: str, **meta) -> dict:
+            return {"type": "system", "subtype": "compact_boundary", "uuid": uuid, "content": "Conversation compacted",
+                    "timestamp": "2026-12-29T07:49:02.689Z", **({"compactMetadata": meta} if meta else {})}
+
+        events = [
+            {"type": "user", "uuid": "u1", "message": {"role": "user", "content": "hi"}},
+            boundary("c1", trigger="manual", preTokens=549877, postTokens=29143, durationMs=90315),
+            boundary("c2", trigger="auto", preTokens=367727, postTokens=54709, durationMs=26),
+            boundary("c3"),
+        ]
+        _write_session(tmp_path, "-Users-dev-proj", "compact-2", events)
+        turns = SessionIndex(projects_dir=tmp_path).get_messages("compact-2")["messages"][::-1]
+        assert [t["role"] for t in turns] == ["user", "tool", "tool", "tool"]
+        assert [(t["tools"][0]["label"], t["tools"][0]["stat"]) for t in turns[1:]] == [
+            ("Conversation compacted in 1m 30s", "550k to 29k tokens"),
+            ("Conversation compacted", "368k to 55k tokens"),
+            ("Conversation compacted", None),
+        ]
+
     def test_ismeta_image_descriptors_are_not_turns(self, tmp_path: Path) -> None:
         # Pasted/read screenshots inject an isMeta user event whose text
         # is "[Image: … Multiply coordinates …]". It is metadata, not a

@@ -145,6 +145,36 @@ def test_a_stopped_turn_says_nothing_more_and_the_next_one_does() -> None:
     assert _got(t) == [("Sure.", 2)] and not t.waiting
 
 
+def test_an_update_is_said_once_and_the_answer_is_still_waited_for() -> None:
+    t = _talk("one", "build it")
+    t.on_line(_user("one"))
+    t.on_line(_reply("SPEECH: One."))
+    t.on_line(_user("build it"))
+    t.on_update("I'll build it now.")  # from the screen
+    t.on_line(_reply("SPEECH UPDATE: I'll build it now.\n\nReading the code."))
+    t.on_line(_reply("SPEECH UPDATE: Found the cause."))
+    assert _got(t)[1:] == [("I'll build it now.", 1), ("Found the cause.", 1)] and t.waiting
+    t.on_line(_reply("SPEECH: Done."))
+    assert _got(t)[-1] == ("Done.", 2) and not t.waiting
+
+
+def test_an_update_never_stands_in_for_the_answer() -> None:
+    t = _talk("hi")
+    t.on_line(_user("hi"))
+    t.on_line(_reply("All good."))
+    t.on_line(_reply("SPEECH UPDATE: Checking\nit now."))
+    t.on_line(END)
+    assert _got(t) == [("Checking it now.", 0), ("reply:All good.", 1)]
+
+
+def test_updates_come_off_the_screen_in_order() -> None:
+    t = _talk("go")
+    t.on_line(_user("go"))
+    screen = "❯ go\n\n⏺ SPEECH UPDATE: Starting.\n\n⏺ Bash(ls)\n\n⏺ SPEECH: Done.\n\n  More\n"
+    assert talk_watch.spoken(screen) == [("Starting.", True, True), ("Done.", True, False)]
+    assert speeches(screen) == [("Done.", True)]
+
+
 # ── The whole way ─────────────────────────────────────────────────────
 
 
@@ -201,3 +231,16 @@ def test_a_message_taken_back_ends_the_wait(monkeypatch) -> None:
     talk_watch.taken_back("s", synced_tab.typeable(f"one {MIC}"))
     assert talk_watch.events("s", 0, 0) == [{"id": 1, "text": "", "upto": 1, "reply": ""}]
     talk_watch._workers.clear()
+
+
+def test_an_update_reaches_the_phone_before_the_answer(client, live: FakeTab) -> None:  # noqa: F811
+    _say(client, f"build it {MIC}")
+    assert _until(lambda: live.sent)
+    live.status = "busy"
+    live.write_record()
+    live.answer = "⏺ SPEECH UPDATE: Starting now.\n\n⏺ Bash(make)"
+    got = client.get("/sessions/sess-1/talk?after=0&wait=5").json()["events"]
+    assert got == [{"id": 1, "text": "Starting now.", "upto": 0, "reply": ""}]
+    live.answer += "\n\n⏺ SPEECH: It works.\n\n  Details"
+    got = client.get("/sessions/sess-1/talk?after=1&wait=5").json()["events"]
+    assert got == [{"id": 2, "text": "It works.", "upto": 1, "reply": ""}]

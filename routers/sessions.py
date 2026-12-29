@@ -1542,6 +1542,12 @@ def _resume_status(session_id: str) -> dict[str, Any]:
         held = _holds.get(session_id) if queued else None
     state = _terminal(session_id)
     asked = synced_tab.question(session_id)
+    terminal = state.as_dict() if state else None
+    if isinstance(state, terminal_activity.TerminalState) and state.active and state.entrypoint == "cli":
+        # Ticket 47: it can take a minute or two, with nothing else to see.
+        compacting = synced_tab.compacting(session_id, state.pid)
+        if compacting is not None:
+            terminal["compacting"] = compacting
     return {
         "running": started is not None,
         "started_at": started,
@@ -1554,7 +1560,7 @@ def _resume_status(session_id: str) -> dict[str, Any]:
         # them instead of a vague "other turns".
         "held_by": _running_elsewhere(session_id) if held == "limit" else [],
         # Another live copy of the session, usually a terminal tab.
-        "terminal": state.as_dict() if state else None,
+        "terminal": terminal,
         # An "Open on Mac" tap waiting for this session's phone turn to end.
         "opening_on_mac": _open_pending(session_id),
         # Ticket 26: queued messages with ids, whether the running turn can
