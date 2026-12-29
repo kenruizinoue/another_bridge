@@ -8,6 +8,14 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `GET /sessions/{id}/talk` (ticket 44) gives the spoken part of an answer
+  as soon as it is on the Mac tab's screen, seconds before the message is
+  complete (`services/talk_watch.py`). Each event says how many of Ken's
+  voice messages it answers, so messages added while Claude works are never
+  answered twice or left out. `/resume/queue` returns `talk` for a voice
+  message. App 1.23.0.
+- `/sessions/{id}/stop` returns once the Mac tab has really stopped, and
+  what Claude had half said is not sent to talk mode (ticket 45). App 1.24.0.
 - Talk mode works in Synced (ticket 43): a voice message typed into the Mac
   tab ends with a microphone, and the tab's hook then asks Claude for the
   short spoken answer. The note lives in `services/spoken_reply_note.txt`,

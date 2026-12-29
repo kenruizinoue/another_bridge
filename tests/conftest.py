@@ -187,7 +187,7 @@ def _trash_in_tmp(tmp_path, monkeypatch):
 def _no_real_typing(monkeypatch):
     """No test types into, or reads, a real iTerm2 tab (ticket 40)."""
     from routers import sessions as sessions_router
-    from services import mac_terminal, synced_tab
+    from services import mac_terminal, synced_tab, talk_watch
 
     def refuse(*_args, **_kwargs):
         raise mac_terminal.OpenError("a test reached the real iTerm2")
@@ -196,5 +196,6 @@ def _no_real_typing(monkeypatch):
     yield
     for state in (synced_tab._opened, synced_tab._reloaded, synced_tab._reloading, synced_tab._drafts, synced_tab._screens,
                   synced_tab._awaited, synced_tab._asked,
-                  sessions_router._auto_on, sessions_router._auto_answers):
+                  sessions_router._auto_on, sessions_router._auto_answers,
+                  talk_watch._talks, talk_watch._asked_at):
         state.clear()

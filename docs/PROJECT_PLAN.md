@@ -192,6 +192,8 @@ can turn into a command line option. After this pass:
 | 41 | The phone answers what a Mac tab asks (folder trust, permissions, Claude's questions) | Done (2026-12-28) |
 | 42 | Automatic mode: a Mac tab's questions answered without Ken, off by default | Done (2026-12-28) |
 | 43 | Talk mode in Synced: the Mac tab's hook asks for the spoken answer | Done (2026-12-28) |
+| 44 | Talk mode in Synced: the spoken part is sent as soon as it is on the Mac's screen; messages added while Claude works | Done (2026-12-28) |
+| 45 | Stop from talk mode: wait for the tab to stop, no half sentence read | Done (2026-12-28) |
 
 ## Phase 1: stop the cheap attacks
 

@@ -47,7 +47,7 @@ from config import (
     ANOTHER_CODER_RESUME_TIMEOUT_SECONDS,
 )
 from jobs import job_manager
-from services import auto_answer, claude_runner, live_runs, mac_terminal, phone_note, process_view, resume_listing, synced_tab, terminal_activity, turn_input
+from services import auto_answer, claude_runner, live_runs, mac_terminal, phone_note, process_view, resume_listing, synced_tab, talk_watch, terminal_activity, turn_input
 from services.rate_limiter import limiter
 from services.session_index import _assistant_blocks, session_index
 
@@ -1433,11 +1433,33 @@ def enqueue_resume(request: Request, session_id: str, body: ResumeRequest) -> di
     preview = _preview(message, body.images, body.files)
     message = _with_files_footer(message, _save_files(session_id, body.files))
 
+    talk = None
+    if body.synced and talk_watch.is_voice(message):
+        # Before it is typed, so its answer can't come first (ticket 44).
+        talk = talk_watch.said(
+            session_id, synced_tab.typeable(message), lambda: session_index.transcript_path(session_id)
+        )
     depth, item_id = _enqueue(
         session_id, cwd, message, body.images, preview, voice=body.voice, force=body.force,
         text=body.message.strip(), spoken=body.spoken, connectors=body.connectors, synced=body.synced,
     )
-    return {"ok": True, "session_id": session_id, "queued": depth, "id": item_id}
+    # ``talk``: the voice message's number and where its answer starts, for
+    # GET /talk.
+    return {"ok": True, "session_id": session_id, "queued": depth, "id": item_id, "talk": talk}
+
+
+@router.get("/sessions/{session_id}/talk")
+@limiter.limit(ANOTHER_CODER_RATE_LIMIT_SESSIONS)
+def talk_events(
+    request: Request, session_id: str, after: int = Query(default=0, ge=0), wait: float = Query(default=20, ge=0, le=25)
+) -> dict[str, Any]:
+    """What to say next in talk mode (ticket 44), waiting up to ``wait``
+    seconds for it. Each event has ``text`` (the spoken part, as soon as it
+    is on the Mac's screen) or, when there was none, the ``reply``; ``upto``
+    is the number of the last voice message it answers. ``known`` is false
+    when the bridge has no talk here, for example after a restart."""
+    found = talk_watch.events(session_id, after, wait)
+    return {"known": found is not None, "events": found or []}
 
 
 class QueueModeRequest(BaseModel):
@@ -1784,6 +1806,21 @@ class StopSessionRequest(BaseModel):
     commands: bool = False
 
 
+STOP_SECONDS = 1.5
+
+
+def _wait_until_stopped(pid: int) -> None:
+    """Claude Code needs about 0.4 s after Esc. A message typed sooner would
+    go into the turn that is ending. It stays busy when it goes straight on
+    with a message that waited, so this gives up soon."""
+    deadline = time.monotonic() + STOP_SECONDS
+    while time.monotonic() < deadline:
+        records = process_view.read_records(terminal_activity.watch.sessions_dir)
+        if not any(r.get("pid") == pid and r.get("status") == "busy" for r in records):
+            return
+        time.sleep(0.1)
+
+
 @router.post("/sessions/{session_id}/stop")
 @limiter.limit(ANOTHER_CODER_RATE_LIMIT_SESSIONS)
 def stop_session(request: Request, session_id: str, body: StopSessionRequest) -> dict[str, Any]:
@@ -1823,6 +1860,9 @@ def stop_session(request: Request, session_id: str, body: StopSessionRequest) ->
                 sent = bool(tty) and mac_terminal.press_escape(tty)
             except mac_terminal.OpenError as err:
                 raise HTTPException(status_code=502, detail=str(err))
+            if sent:
+                talk_watch.stopped(session_id)
+                _wait_until_stopped(pid)
             turn = "mac_tab" if sent else (turn if turn == "mac_tab" else "unsupported")
     stopped_commands = 0
     if body.commands:
@@ -1868,6 +1908,8 @@ def delete_queued(request: Request, session_id: str, item_id: str) -> dict[str, 
         for key in [k for k, (_, _, t) in _trash.items() if now - t > TRASH_SECONDS]:
             _trash.pop(key, None)
         _trash[(session_id, item_id)] = (index, item, now)
+    if item.get("synced") and talk_watch.is_voice(item["message"]):
+        talk_watch.taken_back(session_id, synced_tab.typeable(item["message"]))
     log.info("resume_queue.deleted", session_id=session_id, id=item_id)
     return {"ok": True, "session_id": session_id, "removed": item_id, "position": index}
 
