@@ -175,6 +175,45 @@ def test_updates_come_off_the_screen_in_order() -> None:
     assert speeches(screen) == [("Done.", True)]
 
 
+def test_the_first_sentence_goes_out_while_the_rest_is_written() -> None:
+    t = _talk("why")
+    t.on_line(_user("why"))
+    for grown in ("It burns", "It burns fuel in small", "It burns fuel in cylinders.", "It burns fuel in cylinders. That"):
+        t.on_part(grown)
+    t.on_part("It burns fuel in cylinders. That moves the car. And")  # once only
+    assert _got(t) == [("It burns fuel in cylinders.", 0)] and t.waiting
+    t.on_screen("It burns fuel in cylinders. That moves the car.")
+    t.on_line(_reply("SPEECH: It burns fuel in cylinders. That moves the car.\n\nMore"))
+    t.on_line(END)
+    assert _got(t)[1:] == [("That moves the car.", 1)]
+
+
+def test_a_begun_answer_can_end_in_the_transcript_or_be_all_there_is() -> None:
+    t = _talk("a", "b")
+    t.on_line(_user("a"))
+    t.on_part("One two three *four*. And")
+    t.on_line(_reply("SPEECH: One two three four. And five."))
+    t.on_line(_user("b"))
+    t.on_part("Six seven eight nine. T")
+    t.on_line(_reply("SPEECH: Six seven eight nine."))
+    assert _got(t)[1:] == [("And five.", 1), ("Six seven eight nine.", 1), ("reply:", 2)]
+
+
+def test_an_update_begun_early_is_not_said_twice() -> None:
+    t = _talk("go")
+    t.on_line(_user("go"))
+    t.on_part("Looking at it now. Then")
+    t.on_line(_reply("SPEECH UPDATE: Looking at it now. Then I build."))
+    assert _got(t) == [("Looking at it now.", 0), ("Then I build.", 0)]
+
+
+@pytest.mark.parametrize("text, head", [
+    ("Yes. It works now. And", "Yes. It works now."), ("It took 3.5 seconds in all", ""), ("It is all done now.", ""),
+])
+def test_only_a_surely_finished_sentence_counts(text: str, head: str) -> None:
+    assert talk_watch.first_sentence(text) == head
+
+
 # ── The whole way ─────────────────────────────────────────────────────
 
 

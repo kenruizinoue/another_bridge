@@ -16,7 +16,10 @@ second or so while the first one says "wait":
    - ``background``: the tab must be reloaded (below) but a job it started
      still runs, and a reload would drop it. ``over_background`` reloads
      anyway; ``force`` alone never does.
-   - ``draft``: Ken has unsent text in the tab. Never typed over.
+   - ``draft``: Ken is typing in the tab right now, or his unsent text can't
+     be set aside (the tab must reload, or holds a stashed draft already).
+     Otherwise his text is set aside with Claude Code's own stash key, and
+     Claude Code puts it back once the message is sent (ticket 51).
    - ``no_tab``: the session isn't in an iTerm2 tab the bridge can reach.
 
 2. ``type_message`` types it, presses Enter and looks for the message in
@@ -35,6 +38,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import threading
 import time
 from dataclasses import dataclass
@@ -43,7 +47,7 @@ from typing import Callable, Iterator, Optional
 
 import structlog
 
-from services import mac_terminal, process_view, tab_question, terminal_activity
+from services import mac_terminal, process_view, tab_question, terminal_activity, trace
 from services.tab_question import TRUST_QUESTION, Question
 
 log = structlog.get_logger()
@@ -60,7 +64,9 @@ POLL_SECONDS = 0.3
 # activity check does.
 STALE_TAIL_BYTES = 4 * 1024 * 1024
 
-ENTER, NEWLINE, ERASE = "\r", "\n", "\x7f"
+ENTER, NEWLINE, ERASE, STASH = "\r", "\n", "\x7f", "\x13"
+STASHED = "stashed"  # below the box while a draft is set aside
+HANDS_OFF_SECONDS = 3.0  # nobody touched the Mac for this long: nobody types
 UP, DOWN = "\x1b[A", "\x1b[B"
 # A new tab may ask something before Claude Code records it; look for that
 # this long after the bridge opened it.
@@ -79,6 +85,7 @@ _HINT = re.compile(r'^Try ".*"$')
 class Ready:
     pid: int
     tty: str
+    stash: bool = False  # set aside what is in the box first
 
 
 _guard = threading.Lock()
@@ -169,6 +176,32 @@ def _until(tty: str, good: Callable[[Optional[str]], bool], seconds: float) -> O
         if good(box) or time.monotonic() >= deadline:
             return box
         time.sleep(POLL_SECONDS)
+
+
+def _hands_off_seconds() -> float:
+    """Since the Mac's keyboard or mouse was last touched, 0 if unknown."""
+    try:
+        out = subprocess.run(
+            ["/usr/sbin/ioreg", "-c", "IOHIDSystem", "-r", "-d", "1", "-k", "HIDIdleTime"],
+            capture_output=True, text=True, timeout=3,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return 0.0
+    found = re.search(r'"HIDIdleTime" = (\d+)', out)
+    return int(found.group(1)) / 1e9 if found else 0.0
+
+
+def _being_typed(tty: str, box: str) -> bool:
+    if _hands_off_seconds() >= HANDS_OFF_SECONDS:
+        return False
+    time.sleep(1.2)
+    return _box(tty) != box
+
+
+def _has_stash(screen: str) -> bool:
+    lines = screen.split("\n")
+    rules = [i for i, line in enumerate(lines) if line.startswith("─" * 20)]
+    return bool(rules) and STASHED in "\n".join(lines[rules[-1] + 1 :])
 
 
 def _is_draft(tty: str, box: str) -> bool:
@@ -349,6 +382,9 @@ def _read_question(session_id: str, tty: str) -> Optional[Question]:
     if asked is None and screen and _record(session_id) is not None:
         # Claude waits, but on something this can't read: text only.
         asked = Question(text=question_part(screen))
+    before = _asked.get(session_id, (0.0, None))[1]
+    if asked is not None and (before is None or before.id != asked.id):
+        trace.event("question.shown", session_id, id=asked.id, text=asked.text[-400:], options=[o.label for o in asked.options])
     _asked[session_id] = (time.monotonic(), asked)
     return asked
 
@@ -431,6 +467,7 @@ def answer(session_id: str, question_id: str, choice: int, text: str = "") -> No
         asked = _until_question(tty, lambda q: q is not None and q.id == question_id, 1.0) if tty else None
         if tty is None or asked is None or asked.id != question_id:
             _asked.pop(session_id, None)
+            trace.event("question.refused", session_id, wanted=question_id, now=asked.id if asked else None, text=asked.text[-400:] if asked else "")
             raise AnswerError("the question in the Mac tab changed, look at it again", stale=True)
         if not 0 <= choice < len(asked.options):
             raise AnswerError("that is not one of the choices")
@@ -527,11 +564,21 @@ def _prepare(
         if time.time() - started < SETTLE_SECONDS:
             return _hold(session_id, "opening")
         return _hold(session_id, "question", screen)
-    if _is_draft(tty, box):
-        return _hold(session_id, "draft")
+    old_copy = _phone_turns_newer(transcript, max(started, _reloaded.get((session_id, pid), 0.0)))
+    stash = False
+    if box and not _HINT.match(box):
+        # Ken's text or a gray hint. The stash key does nothing to a hint, so
+        # there is no need to find out, which took a second or two.
+        if old_copy or _has_stash(screen):
+            if _is_draft(tty, box):
+                return _hold(session_id, "draft")
+        elif _being_typed(tty, box):
+            return _hold(session_id, "draft")
+        else:
+            stash = True
 
-    ready = Ready(pid=pid, tty=tty)
-    if _phone_turns_newer(transcript, max(started, _reloaded.get((session_id, pid), 0.0))):
+    ready = Ready(pid=pid, tty=tty, stash=stash)
+    if old_copy:
         if busy:
             return _hold(session_id, "tab_busy")  # it can't reload mid-turn
         state = terminal_activity.watch.state(session_id, transcript, records={session_id: rec})
@@ -549,10 +596,12 @@ def type_message(session_id: str, ready: Ready, message: str, transcript: Option
     text = typeable(message)
     with _guard:
         offset = transcript.stat().st_size if transcript is not None and transcript.exists() else 0
-        if not mac_terminal.type_pieces(ready.tty, pieces_of(text)):
+        if ready.stash:
+            if not mac_terminal.type_pieces(ready.tty, [STASH]):
+                return False
+            time.sleep(ENTER_DELAY_SECONDS)
+        if not mac_terminal.type_pieces(ready.tty, [*pieces_of(text), ENTER], last_after=ENTER_DELAY_SECONDS):
             return False
-        time.sleep(ENTER_DELAY_SECONDS)
-        mac_terminal.type_pieces(ready.tty, [ENTER])
         if _confirm(ready, text, transcript, offset):
             return True
         # Still in the box: the Enter got lost, so press it once more.

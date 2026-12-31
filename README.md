@@ -281,6 +281,32 @@ Auth is checked before any handler runs (router-level FastAPI `Depends(verify_ap
 
 ---
 
+### See what happened
+
+The bridge and the app keep one timeline of what they did, with times: each
+request, each step of a message into the Mac tab, and in talk mode the words
+heard, the engines and the voice. It stays on the Mac in
+`~/.another_coder/trace`, readable only by you, for 7 days
+(`ANOTHER_BRIDGE_TRACE_DAYS`, 0 turns it off).
+
+```bash
+python3 scripts/trace_view.py --last 15m          # the timeline
+python3 scripts/trace_view.py --turns --last 1h   # each spoken message, and where its time went
+```
+
+
+## Faster voice in talk mode
+
+```bash
+python3 scripts/install_talk_hook.py            # --remove takes it out
+```
+
+This adds a `MessageDisplay` hook to `~/.claude/settings.json`. While a phone
+waits for a spoken answer, Claude Code hands each finished line of the reply to
+the bridge through small files in `~/.another_coder/talk_lines`, which are
+deleted when read. At any other time the hook does nothing. Without it the
+bridge reads the tab's screen, which can be a second behind.
+
 ## Development
 
 ```bash

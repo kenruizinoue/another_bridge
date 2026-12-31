@@ -33,7 +33,7 @@ def _iso(at: float) -> str:
 class FakeTab:
     def __init__(self, transcript: Path, sid: str = "sess-1") -> None:
         self.sid, self.transcript = sid, transcript
-        self.box, self.hint = "", ""
+        self.box, self.hint, self.stash = "", "", ""
         self.status = "idle"
         self.started = time.time() - 3600
         self.has_record, self.starting = True, False
@@ -73,9 +73,9 @@ class FakeTab:
             return TRUST
         if self.menu is not None:
             return f"{RULE}\n{self.menu}"
-        return f"some reply\n{RULE}\n❯\xa0{self.box or self.hint}\n{RULE}\n  bypass permissions on"
+        return f"some reply\n{RULE}\n❯\xa0{self.box or self.hint}\n{RULE}\n  bypass permissions on" + (" · draft stashed" if self.stash else "")
 
-    def type(self, tty: str, pieces: list[str], run=None) -> bool:
+    def type(self, tty: str, pieces: list[str], run=None, *, last_after: float = 0) -> bool:
         assert tty == TTY
         self.typed += pieces
         for p in pieces:
@@ -83,6 +83,8 @@ class FakeTab:
                 self.enter()
             elif p == "\x7f":
                 self.box = self.box[:-1]
+            elif p == "\x13":  # as Claude Code 2.1.358 does it
+                self.box, self.stash = ("", self.box) if self.box else (self.stash, "")
             else:
                 self.box += p
         return True
@@ -104,6 +106,7 @@ class FakeTab:
             self.reloads += 1
             return
         self.sent.append(text)
+        self.box, self.stash = self.stash, ""
         if text.startswith("/"):
             return
         if self.status == "busy":
@@ -133,6 +136,7 @@ def tab(index, monkeypatch):  # noqa: F811
         t.starting = True
 
     monkeypatch.setattr(mac_terminal, "open_tab", open_tab)
+    monkeypatch.setattr(synced_tab, "_hands_off_seconds", lambda: 60.0)
     real_sleep = time.sleep
     monkeypatch.setattr(synced_tab.time, "sleep", lambda s: real_sleep(min(s, 0.005)))
     for name, value in (("CONFIRM_SECONDS", 0.15), ("SCREEN_SECONDS", 0.15), ("RELOAD_SECONDS", 0.3)):
@@ -208,7 +212,33 @@ class TestPrepare:
         assert _send(tab, "kiwi", force=True)
         assert tab.sent == ["kiwi"]
 
-    def test_a_draft_is_never_typed_over_and_probed_once(self, tab: FakeTab) -> None:
+    def test_a_draft_is_set_aside_and_comes_back(self, tab: FakeTab) -> None:
+        tab.box = "half written"
+        assert _send(tab, "from the phone")
+        assert tab.sent == ["from the phone"] and tab.box == "half written"
+        tab.status = "busy"
+        assert _send(tab, "one more", force=True)
+        assert tab.sent[1:] == ["one more"] and tab.box == "half written"
+
+    def test_nothing_is_sent_while_ken_types_there(self, tab: FakeTab, monkeypatch) -> None:
+        monkeypatch.setattr(synced_tab, "_hands_off_seconds", lambda: 0.1)
+        tab.box = "half"
+        real = synced_tab._box
+        monkeypatch.setattr(synced_tab, "_box", lambda tty: (real(tty) or "") + " more")
+        assert _prepare(tab) == "draft"
+        assert tab.typed == []
+        monkeypatch.setattr(synced_tab, "_box", real)  # he stopped, but works elsewhere on the Mac
+        assert _send(tab, "hi") and tab.box == "half"
+
+    def test_a_second_draft_is_never_set_aside_over_the_first(self, tab: FakeTab) -> None:
+        tab.box, tab.stash = "second", "first"
+        assert _prepare(tab) == "draft"
+        assert (tab.box, tab.stash) == ("second", "first")
+        tab.box, tab.hint = "", HINT
+        assert _send(tab, "hi") and tab.sent == ["hi"]
+
+    def test_a_draft_holds_a_reload_and_is_probed_once(self, tab: FakeTab) -> None:
+        tab.line("user", "from the phone", entrypoint="sdk-cli", at=time.time() - 60)
         tab.box = "half written"
         assert _prepare(tab) == "draft"
         assert tab.box == "half written" and tab.typed == ["x", "\x7f"]
@@ -326,10 +356,19 @@ class TestScripts:
 
     def test_text_is_passed_as_arguments_never_as_script(self) -> None:
         run, calls = self._run("sent\n")
-        assert mac_terminal.type_pieces(TTY, ['"; do shell script "x"'], run)
+        assert mac_terminal.type_pieces(TTY, ['"; do shell script "x"', "\r"], run, last_after=0.3)
         args, kw = calls[0]
-        assert args[2:] == [TTY, '"; do shell script "x"']
+        assert args[2:] == [TTY, "", "", "", "300", '"; do shell script "x"', "\r"]
         assert "do shell script" not in kw["input"]
+
+    def test_the_place_of_a_tab_is_asked_first_next_time(self) -> None:
+        run, calls = self._run("sent 12 3 ABC-1\n")
+        assert mac_terminal.type_pieces(TTY, ["a"], run)
+        assert mac_terminal.read_screen(TTY, self._run("screen 12 4 ABC-1\nline 1\n")[0]) == "line 1\n"
+        mac_terminal.type_pieces(TTY, ["a"], run)
+        assert calls[1][0][2:6] == [TTY, "12", "4", "ABC-1"]
+        assert not mac_terminal.type_pieces(TTY, ["a"], self._run("missing\n")[0])
+        assert TTY not in mac_terminal._places
 
     def test_missing_gone_and_bad_tty(self) -> None:
         assert not mac_terminal.type_pieces(TTY, ["a"], self._run("missing\n")[0])
@@ -419,7 +458,7 @@ class TestApi:
         assert _wait(lambda: tab.sent == ["lost"])
 
     def test_switching_to_phone_sends_waiting_messages_as_phone_turns(self, api, tab: FakeTab, monkeypatch) -> None:
-        tab.box = "Ken is typing"
+        tab.box, tab.stash = "Ken is typing", "an older draft"
         seen = {}
 
         def spawn(session_id, cwd, message, images, job_id, spoken=False, connectors=True):

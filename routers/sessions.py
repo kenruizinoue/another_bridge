@@ -12,6 +12,8 @@ bridge: the include-level ``verify_api_key`` gate in main.py, plus a
 per-route slowapi limit keyed on the shared X-Coder-Key.
 """
 
+import asyncio
+import hashlib
 import base64
 import binascii
 import json
@@ -28,6 +30,7 @@ from typing import Any, Iterator
 
 import structlog
 from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -47,7 +50,7 @@ from config import (
     ANOTHER_CODER_RESUME_TIMEOUT_SECONDS,
 )
 from jobs import job_manager
-from services import auto_answer, claude_runner, live_runs, mac_terminal, phone_note, process_view, resume_listing, synced_tab, talk_watch, terminal_activity, turn_input
+from services import auto_answer, claude_runner, live_runs, mac_terminal, phone_note, process_view, resume_listing, synced_tab, talk_watch, terminal_activity, trace, turn_input
 from services.rate_limiter import limiter
 from services.session_index import _assistant_blocks, session_index
 
@@ -845,6 +848,7 @@ def _deliver_synced(session_id: str, cwd: str, item: dict) -> str | None:
                 return "busy"  # deleted, moved or switched meanwhile: look again
             item["typing"] = True
             _holds.pop(session_id, None)
+        trace.event("synced.typing", session_id, id=item["id"], stash=ready.stash)
         message = _with_photos_footer(item["message"], _save_images(session_id, item["images"]))
         sent = synced_tab.type_message(session_id, ready, message, transcript)
     except (mac_terminal.OpenError, OSError, ValueError) as err:
@@ -897,6 +901,8 @@ def _drain_queue(session_id: str, cwd: str) -> None:
                 log.error("synced.crashed", session_id=session_id, error=str(err)[:300])
                 reason = "no_tab"
             with _queue_guard:
+                if reason != _holds.get(session_id):
+                    trace.event("synced.hold", session_id, reason=reason)
                 if reason is None or reason == "busy":
                     _holds.pop(session_id, None)
                 else:
@@ -989,6 +995,7 @@ def _enqueue(
             }
         )
         depth = len(_queues[session_id])
+    trace.event("queue.add", session_id, id=item_id, text=preview, depth=depth, synced=synced, force=force, spoken=spoken)
     _ensure_worker(session_id, cwd)
     return depth, item_id
 
@@ -1057,15 +1064,43 @@ def list_sessions(
     )
     # Each card says whether a terminal tab holds the session and is
     # working, so the list can show it before Ken opens the chat.
-    records = terminal_activity.watch.records()
+    terminals = _terminals()
     for card in sessions:
-        state = None
-        if card["session_id"] in records:
-            state = terminal_activity.watch.state(
-                card["session_id"], session_index.transcript_path(card["session_id"]), records=records
-            )
-        card["terminal"] = state.as_dict() if state else None
+        card["terminal"] = terminals.get(card["session_id"])
     return {"sessions": sessions, "total": total, "limit": limit, "offset": offset}
+
+
+def _terminals() -> dict[str, dict[str, Any]]:
+    """session id -> what its terminal tab does now, for every open tab."""
+    records = terminal_activity.watch.records()
+    states = {
+        sid: terminal_activity.watch.state(sid, session_index.transcript_path(sid), records=records)
+        for sid in records
+    }
+    return {sid: state.as_dict() for sid, state in states.items() if state}
+
+
+LIVE_CHECK_SECONDS = 1.0
+
+
+@router.get("/sessions/live")
+@limiter.limit(ANOTHER_CODER_RATE_LIMIT_SESSIONS)
+async def live_sessions(
+    request: Request, seen: str = Query(default="", max_length=64), wait: float = Query(default=25, ge=0, le=25)
+) -> dict[str, Any]:
+    """The ``terminal`` of every open tab, as soon as it differs from the
+    ``seen`` version, or after ``wait`` seconds (ticket 50). The home list
+    keeps one such request open instead of asking again and again. Async, so
+    a waiting phone holds no worker thread. Declared before
+    /sessions/{session_id}, which would match it too."""
+    deadline = time.monotonic() + wait
+    while True:
+        terminals = await run_in_threadpool(_terminals)
+        version = hashlib.sha256(json.dumps(terminals, sort_keys=True).encode()).hexdigest()[:16]
+        left = deadline - time.monotonic()
+        if version != seen or left <= 0 or await request.is_disconnected():
+            return {"version": version, "terminals": terminals}
+        await asyncio.sleep(min(left, LIVE_CHECK_SECONDS))
 
 
 @router.get("/sessions/models")

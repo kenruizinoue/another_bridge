@@ -243,3 +243,58 @@ def test_the_folder_question_of_a_tab_the_bridge_opened(client, tab: FakeTab, mo
 def test_an_unknown_session(client) -> None:  # noqa: F811
     r = client.post("/sessions/nope/answer", json={"question_id": "x", "choice": 0})
     assert r.status_code == 404
+
+
+# Claude Code 2.1.358, captured on 2026-12-30 (ticket 54).
+COUNTDOWN = f"""⏺ Bash(for f in ${{(f)F}}; do echo "$f"; done)
+  ⎿  Waiting…
+
+{RULE}
+ Bash command
+ Run shell command
+
+{DASHES}
+ │ for f in ${{(f)F}}; do echo "$f at 10:30"; done
+{DASHES}
+
+ │ Claude Code can't be sure it read this command the way the shell will, so it can't rule out a dangerous
+ │ removal. Read the command, and don't go ahead if you can't tell what it does.
+ ⚠ Claude Code will automatically block this request in 1:59, to avoid holding up an unattended session
+
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+
+ tab to amend · ctrl+x r to report unwanted prompt · esc to cancel
+"""
+
+
+@pytest.mark.parametrize("clock", ["1:58", "0:07", "59s"])
+def test_a_countdown_is_still_the_same_question(clock: str) -> None:
+    first, later = parse(COUNTDOWN), parse(COUNTDOWN.replace("1:59", clock))
+    assert [o.label for o in first.options] == ["Yes", "No"]
+    assert clock in later.text  # the phone still shows it
+    assert later.id == first.id
+
+
+def test_a_time_inside_the_command_is_another_question() -> None:
+    assert parse(COUNTDOWN).id != parse(COUNTDOWN.replace("10:30", "10:31")).id
+    warned = COUNTDOWN.replace("│ for f", "│ ⚠ automatically block in 5:00; for f")
+    assert parse(warned).id != parse(warned.replace("5:00", "4:00")).id
+
+
+def test_yes_works_while_it_counts_down(tab: FakeTab) -> None:
+    seen = parse(COUNTDOWN).id
+    left = iter(range(58, 0, -1))
+    pressed: list[str] = []
+
+    def screen(_tty: str) -> str:
+        return "❯ \n" if "\r" in pressed else COUNTDOWN.replace("1:59", f"0:{next(left):02d}")
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(synced_tab, "_asking_tty", lambda _sid: TTY)
+        mp.setattr(mac_terminal, "read_screen", screen)
+        mp.setattr(mac_terminal, "type_pieces", lambda _tty, pieces: pressed.extend(pieces) or True)
+        synced_tab.answer("sess-1", seen, 0)
+    assert pressed == [synced_tab.ENTER]

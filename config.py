@@ -147,6 +147,10 @@ class Settings(BaseSettings):
     # Small copies of shared images for the phone's file list (ticket 36).
     # Empty means ~/.another_coder/thumbs.
     another_bridge_thumbs_dir: str = ""
+    # The timeline of phone and bridge events (ticket 52): one file a day,
+    # kept this many days. 0 = off. Empty dir = ~/.another_coder/trace.
+    another_bridge_trace_days: int = Field(default=7, ge=0)
+    another_bridge_trace_dir: str = ""
 
     # ── Persistence ────────────────────────────────────────────────
     # Empty → resolved to ~/.another_coder/sessions.db at consumer
@@ -310,6 +314,12 @@ ANOTHER_BRIDGE_THUMBS_DIR: Path = (
     Path(settings.another_bridge_thumbs_dir).expanduser()
     if settings.another_bridge_thumbs_dir.strip()
     else Path.home() / ".another_coder" / "thumbs"
+)
+ANOTHER_BRIDGE_TRACE_DAYS: int = settings.another_bridge_trace_days
+ANOTHER_BRIDGE_TRACE_DIR: Path = (
+    Path(settings.another_bridge_trace_dir).expanduser()
+    if settings.another_bridge_trace_dir.strip()
+    else Path.home() / ".another_coder" / "trace"
 )
 ANOTHER_BRIDGE_CLAUDE_SESSIONS_DIR: Path = (
     Path(settings.another_bridge_claude_sessions_dir).expanduser()

@@ -239,12 +239,24 @@ _FIND_SESSION = """on find(theTTY)
     end tell
     return missing value
 end find
+
+on locate(theTTY, w, n, u)
+    if u is not "" then
+        try
+            set w to w as integer
+            set n to n as integer
+            tell application "iTerm" to if tty of session id u of tab n of window id w is theTTY then return {w, n, u}
+        end try
+    end if
+    return find(theTTY)
+end locate
 """
 
 TYPE_SCRIPT = _FIND_SESSION + """on run argv
-    set f to my find(item 1 of argv)
+    set f to my locate(item 1 of argv, item 2 of argv, item 3 of argv, item 4 of argv)
     if f is missing value then return "missing"
-    repeat with i from 2 to (count of argv)
+    repeat with i from 6 to (count of argv)
+        if i is (count of argv) then delay ((item 5 of argv) as integer) / 1000
         set done to false
         repeat 4 times
             try
@@ -260,14 +272,14 @@ TYPE_SCRIPT = _FIND_SESSION + """on run argv
         if not done then return "failed"
         delay 0.02
     end repeat
-    return "sent"
+    return "sent " & (item 1 of f) & " " & (item 2 of f) & " " & (item 3 of f)
 end run
 """
 
 SCREEN_SCRIPT = _FIND_SESSION + """on run argv
-    set f to my find(item 1 of argv)
+    set f to my locate(item 1 of argv, item 2 of argv, item 3 of argv, item 4 of argv)
     if f is missing value then return "missing"
-    tell application "iTerm" to tell session id (item 3 of f) of tab (item 2 of f) of window id (item 1 of f) to return "screen" & linefeed & contents
+    tell application "iTerm" to tell session id (item 3 of f) of tab (item 2 of f) of window id (item 1 of f) to return "screen " & (item 1 of f) & " " & (item 2 of f) & " " & (item 3 of f) & linefeed & contents
 end run
 """
 
@@ -284,16 +296,44 @@ def _osascript(script: str, args: list[str], timeout: float, run: Callable[..., 
     return result.stdout or ""
 
 
-def type_pieces(tty: str, pieces: list[str], run: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> bool:
-    """Type ``pieces`` in order into the iTerm2 session on ``tty``. False
+# Where each tab was last time. Looking through every tab takes 0.2 s; one
+# question tells if it is still there.
+_places: dict[str, list[str]] = {}
+
+
+def _place(tty: str) -> list[str]:
+    return _places.get(tty) or ["", "", ""]
+
+
+def _remember(tty: str, head: str) -> str:
+    """Keep the place from an answer like "sent 12 3 <id>"; its first word."""
+    word, *place = head.split() or [""]
+    if len(place) == 3:
+        _places[tty] = place
+    else:
+        _places.pop(tty, None)
+    return word
+
+
+def type_pieces(
+    tty: str, pieces: list[str], run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    *, last_after: float = 0,
+) -> bool:
+    """Type ``pieces`` in order into the iTerm2 session on ``tty``, the last
+    one ``last_after`` seconds after the others (an Enter; a call of its own
+    takes a quarter of a second more). False
     when no iTerm2 session has that tty (nothing was typed). OpenError when
     it stopped partway: part of the text may be in the tab."""
     if not _TTY.match(tty):
         raise OpenError(f"not a terminal device: {tty!r}")
-    out = _osascript(TYPE_SCRIPT, [tty, *pieces], OSASCRIPT_TIMEOUT_SECONDS + 0.1 * len(pieces), run).strip()
-    if out == "missing":
+    out = _osascript(
+        TYPE_SCRIPT, [tty, *_place(tty), str(round(last_after * 1000)), *pieces],
+        OSASCRIPT_TIMEOUT_SECONDS + last_after + 0.1 * len(pieces), run,
+    ).strip()
+    word = _remember(tty, out)
+    if word == "missing":
         return False
-    if out != "sent":
+    if word != "sent":
         raise OpenError(f"typing stopped partway: {out[:60]}")
     return True
 
@@ -304,6 +344,6 @@ def read_screen(tty: str, run: Callable[..., subprocess.CompletedProcess] = subp
     second, so this can be 1 to 3 seconds old."""
     if not _TTY.match(tty):
         raise OpenError(f"not a terminal device: {tty!r}")
-    out = _osascript(SCREEN_SCRIPT, [tty], OSASCRIPT_TIMEOUT_SECONDS, run)
+    out = _osascript(SCREEN_SCRIPT, [tty, *_place(tty)], OSASCRIPT_TIMEOUT_SECONDS, run)
     head, _, body = out.partition("\n")
-    return body if head.strip() == "screen" else None
+    return body if _remember(tty, head) == "screen" else None

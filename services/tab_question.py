@@ -22,6 +22,9 @@ _DASHES = re.compile(r"^\s*╌+\s*$")
 _FOOTER = re.compile(r"\besc to (cancel|exit|go back)\b|\benter to (confirm|select|submit)\b", re.I)
 _CURSOR = re.compile(r"^\s*❯\s")
 _NUMBERED = re.compile(r"^(?P<lead>\s*(?:❯\s*)?)(?P<n>\d{1,2})\.\s+(?:\[(?P<box>[^\]])\]\s+)?(?P<label>\S.*)$")
+# Claude Code's own warning, under the command, counts down to a No. Only its
+# clock is left out of the id: a time inside a command still counts.
+_COUNTDOWN = re.compile(r"(?m)^(\s*⚠ .*\bautomatically (?:block|deny|allow|approve)\b.* in )[\dhms: ]*\d[hms]?(?=[,.\s]|$)")
 _BUTTONS = frozenset({"Next", "Submit"})
 _TYPED = "Type something"
 
@@ -43,8 +46,9 @@ class Question:
 
     @property
     def id(self) -> str:
-        """Changes when the question or a checkbox does, not the cursor."""
-        parts = [self.text, *(f"{o.label}|{o.detail}|{o.checked}" for o in self.options)]
+        """Changes when the question or a checkbox does, not the cursor or
+        the countdown (ticket 54)."""
+        parts = [_COUNTDOWN.sub(r"\1", self.text), *(f"{o.label}|{o.detail}|{o.checked}" for o in self.options)]
         return hashlib.sha256("\n".join(parts).encode()).hexdigest()[:16]
 
     @property

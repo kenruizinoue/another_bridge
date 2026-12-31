@@ -198,6 +198,15 @@ can turn into a command line option. After this pass:
 | 47 | Tell the phone when the Mac tab compacts the chat, and for how long | Built (2026-12-29), to be tried on the phone |
 | 48 | The chat keeps a line where the conversation was compacted | Built (2026-12-29), to be tried on the phone |
 | 49 | "Working in the Mac terminal" clears as soon as a /compact, a slash command or an Esc ends | Built (2026-12-29) |
+| 50 | `GET /sessions/live`: the home list hears at once when a tab starts or stops working | Built (2026-12-29), to be tried on the phone |
+| 51 | Unsent text in the Mac tab is set aside, not waited for; faster talk mode | Built (2026-12-30), to be tried on the phone |
+| 52 | One timeline of phone and bridge events, and a tool to read it | Built (2026-12-30), to be tried on the phone |
+| 53 | Talk mode: a spoken line before the first tool, always | Built (2026-12-30) |
+| 54 | A question with a countdown stays the same question; questions are in the timeline | Built (2026-12-30) |
+| 55 | The first spoken sentence goes out while the rest is written | Built (2026-12-30), to be tried on the phone |
+| 56 | Text and Enter in one script, shorter first sentence, faster screen checks | Built (2026-12-30) |
+| 57 | Spoken lines from the MessageDisplay hook, tabs found by their last place | Built (2026-12-30) |
+| 58 | Commands left running in a tab show on the phone | Built (2026-12-31) |
 
 ## Phase 1: stop the cheap attacks
 

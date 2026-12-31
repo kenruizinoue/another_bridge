@@ -18,6 +18,7 @@ import contextlib
 import json
 import os
 import subprocess
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,7 +27,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from routers import sessions as sessions_router
-from services import terminal_activity
+from services import process_view, terminal_activity
 from services.terminal_activity import TerminalWatch
 
 from tests.test_sessions import _reset_resume_state, client, index  # noqa: F401  (fixtures)
@@ -79,7 +80,7 @@ def test_busy_terminal_is_active(tmp_path: Path) -> None:
     _record(tmp_path, "s1", status="busy")
     state = TerminalWatch(tmp_path, own_pid=1).state("s1", None)
     assert state is not None and state.busy and state.active
-    assert state.as_dict() == {"open": True, "busy": True, "active": True, "agents": 0, "waiting": False}
+    assert state.as_dict() == {"open": True, "busy": True, "active": True, "agents": 0, "waiting": False, "shells": 0}
 
 
 def test_idle_and_quiet_terminal_is_open_but_not_active(tmp_path: Path) -> None:
@@ -324,7 +325,7 @@ def test_a_busy_terminal_queues_the_phone_message(client: TestClient, terminal, 
 
     status = client.get("/sessions/sess-1/resume/status").json()
     assert status["queue_count"] == 1
-    assert status["terminal"] == {"open": True, "busy": True, "active": True, "agents": 0, "waiting": False}
+    assert status["terminal"] == {"open": True, "busy": True, "active": True, "agents": 0, "waiting": False, "shells": 0}
     assert _wait(lambda: client.get("/sessions/sess-1/resume/status").json()["held"] == "terminal")
 
     terminal("idle")  # the terminal finishes; the queue runs the message
@@ -402,8 +403,57 @@ def test_the_default_cap_is_three() -> None:
 
 def test_cards_show_the_terminal(client: TestClient, terminal) -> None:  # noqa: F811
     card = client.get("/sessions").json()["sessions"][0]
-    assert card["terminal"] == {"open": True, "busy": True, "active": True, "agents": 0, "waiting": False}
+    assert card["terminal"] == {"open": True, "busy": True, "active": True, "agents": 0, "waiting": False, "shells": 0}
 
 
 def test_cards_without_a_terminal_say_none(client: TestClient) -> None:  # noqa: F811
     assert client.get("/sessions").json()["sessions"][0]["terminal"] is None
+
+
+# ── The home list's open request (ticket 50) ──────────────────────────
+
+
+def test_live_answers_at_once_then_waits_for_a_change(client: TestClient, terminal, monkeypatch) -> None:  # noqa: F811
+    monkeypatch.setattr(sessions_router, "LIVE_CHECK_SECONDS", 0.05)
+    first = client.get("/sessions/live").json()
+    assert first["terminals"]["sess-1"]["active"] is True
+
+    began = time.monotonic()
+    same = client.get("/sessions/live", params={"seen": first["version"], "wait": 0.3}).json()
+    assert same == first and time.monotonic() - began >= 0.3
+
+    timer = threading.Timer(0.3, terminal, ["idle"])
+    timer.start()
+    began = time.monotonic()
+    after = client.get("/sessions/live", params={"seen": first["version"], "wait": 10}).json()
+    timer.join()
+    assert after["version"] != first["version"] and time.monotonic() - began < 5
+    assert after["terminals"]["sess-1"]["active"] is False
+
+
+def test_live_without_tabs_is_empty(client: TestClient) -> None:  # noqa: F811
+    assert client.get("/sessions/live").json()["terminals"] == {}
+
+
+# ── Commands left running (ticket 58) ─────────────────────────────────
+
+
+def test_a_background_command_shows_but_holds_nothing(tmp_path: Path, monkeypatch) -> None:
+    """December 31, 2026: an install ran for a minute after the turn ended,
+    and the phone showed the session as idle."""
+    wrapped = "/bin/zsh -c source ~/.claude/shell-snapshots/s.sh && eval 'bash install.sh' < /dev/null && pwd -P >| /tmp/x"
+    rows = {
+        90001: process_view.Proc(90001, OTHER_PID, 90001, 60, 0.0, wrapped),
+        90002: process_view.Proc(90002, 90001, 90001, 60, 0.0, "bash install.sh"),
+        90003: process_view.Proc(90003, OTHER_PID, 90003, 60, 0.0, "caffeinate -i -t 300"),
+    }
+    monkeypatch.setattr(process_view, "read_ps", lambda: rows)
+    monkeypatch.setattr(terminal_activity, "_shells", (float("-inf"), {}))
+    watch = TerminalWatch(tmp_path / "s", own_pid=1)
+    _record(tmp_path / "s", "a")
+    state = watch.state("a", None)
+    assert state is not None and state.shells == 1 and not state.active
+    assert state.as_dict()["shells"] == 1
+    _record(tmp_path / "s", "a", status="busy")
+    state = watch.state("a", None)
+    assert state is not None and state.shells == 0 and state.active

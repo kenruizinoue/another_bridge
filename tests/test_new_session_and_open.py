@@ -244,6 +244,7 @@ class TestPhoneTurnNote:
         assert f"{sessions_router.PHONE_TURN_NOTE} {sessions_router.SPOKEN_REPLY_NOTE}" in sent
         spoken = sessions_router.SPOKEN_REPLY_NOTE
         assert '"SPEECH: "' in spoken and "under 60 words" in spoken and "code" in spoken
+        assert "whenever you will use any tool" in spoken and '"SPEECH UPDATE: "' in spoken  # ticket 53
         assert spawned[0]["proc"].stdin.texts()[0] == "how is it going"  # his words, the note aside
 
     def test_a_queued_talk_mode_message_keeps_the_note(self, client, spawned) -> None:

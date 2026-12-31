@@ -44,6 +44,8 @@ from config import (
     ANOTHER_BRIDGE_TERMINAL_LINE_SECONDS,
 )
 
+from services import process_view
+
 log = structlog.get_logger()
 
 # How much of a transcript's end to read when looking for the other
@@ -69,11 +71,14 @@ class TerminalState:
     active: bool  # busy, or its lines or agents changed within the window
     agents: int  # its agent transcripts that changed within the window
     waiting: bool = False  # it shows a question or a permission prompt
+    # Commands left running after its turn ended (an install, a server). Not
+    # "active": the tab is free, so messages don't wait for them (ticket 58).
+    shells: int = 0
 
     def as_dict(self) -> dict:
         return {
             "open": True, "busy": self.busy, "active": self.active, "agents": self.agents,
-            "waiting": self.waiting,
+            "waiting": self.waiting, "shells": self.shells,
         }
 
 
@@ -104,6 +109,24 @@ def _parent_pids(pids: list[int]) -> dict[int, int]:
         if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
             parents[int(parts[0])] = int(parts[1])
     return parents
+
+
+SHELLS_FRESH_SECONDS = 0.9
+_shells: tuple[float, dict[int, int]] = (float("-inf"), {})
+
+
+def background_shells(pid: int) -> int:
+    """How many Bash commands run under this Claude process. One ``ps``
+    serves all open tabs of a check."""
+    global _shells
+    now = time.monotonic()
+    if now - _shells[0] > SHELLS_FRESH_SECONDS:
+        counts: dict[int, int] = {}
+        for proc in process_view.read_ps().values():
+            if process_view.bash_command(proc.command) is not None:
+                counts[proc.ppid] = counts.get(proc.ppid, 0) + 1
+        _shells = (now, counts)
+    return _shells[1].get(pid, 0)
 
 
 def _epoch(ts: object) -> Optional[float]:
@@ -262,6 +285,8 @@ class TerminalWatch:
                 pid=int(rec["pid"]), entrypoint=entrypoint, busy=busy,
                 active=busy or recent or agents > 0, agents=agents,
                 waiting=rec.get("status") == "waiting",
+                # Mid-turn, a command is just the turn's own step.
+                shells=0 if busy else background_shells(int(rec["pid"])),
             )
         except Exception as err:  # fail open, never break a send
             self._warn(err)

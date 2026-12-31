@@ -27,8 +27,8 @@ from config import (
     ANOTHER_BRIDGE_THUMBS_DIR,
     CLAUDE_MODEL,
 )
-from routers import auth as auth_router, chat, files, github, health, implementation, jobs, planning, processes, repos, sessions, tts
-from services import mac_terminal
+from routers import auth as auth_router, chat, files, github, health, implementation, jobs, planning, processes, repos, sessions, trace as trace_router, tts
+from services import mac_terminal, talk_lines, trace
 from services.compression import JSONGzipMiddleware
 from services.file_roots import FileBrowser, parse_roots
 from services.guard import GuardMiddleware
@@ -74,6 +74,10 @@ async def lifespan(_app: FastAPI):
     # Unsafe keys or a bad file root stop the boot here, before the
     # server accepts a request. Neither error ever includes a key value.
     validate_keys()
+    talk_lines.clear()
+    steps = structlog.get_config()["processors"]
+    if trace.log_tap not in steps:
+        structlog.configure(processors=[trace.log_tap, *steps])
     mac_terminal.validate_config(ANOTHER_BRIDGE_TERMINAL_APP, ANOTHER_BRIDGE_NEW_SESSION_CWD)
     _app.state.file_browser = FileBrowser(parse_roots(ANOTHER_BRIDGE_FILE_ROOTS))
     _app.state.thumbnails = Thumbnails(ANOTHER_BRIDGE_THUMBS_DIR)
@@ -129,6 +133,8 @@ app.add_middleware(SlowAPIMiddleware)
 # Added last so it runs first: the key check and size caps happen before
 # rate limiting, routing or any body read. See services/guard.py.
 app.add_middleware(GuardMiddleware)
+# Outside the guard, so a refused request is in the timeline too.
+app.add_middleware(trace.TraceMiddleware)
 
 
 @app.exception_handler(RateLimitExceeded)
@@ -163,6 +169,7 @@ app.include_router(repos.router, dependencies=_authed)
 # from the on-disk Claude Code transcript tree (read-only; no resume).
 app.include_router(sessions.router, dependencies=_phone)
 app.include_router(processes.router, dependencies=_phone)
+app.include_router(trace_router.router, dependencies=_phone)
 # Speech synthesis proxy — POST /tts forwards to the local Kokoro
 # OpenAI-compatible endpoint for the mobile voice conversation mode.
 app.include_router(tts.router, dependencies=_phone)

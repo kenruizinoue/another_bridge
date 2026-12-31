@@ -8,6 +8,26 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `terminal.shells`: the commands a Mac tab left running after its turn (ticket
+  58). The session looked idle on the phone during a long install. They don't
+  hold messages.
+- Talk mode in Synced: the first sentence of a spoken part goes to the phone
+  while Claude still writes the rest (ticket 55), so the voice starts sooner.
+- A phone message gets its Enter in the same script as its text, and the
+  spoken part starts with a shorter sentence (ticket 56).
+- The spoken lines come from Claude Code's MessageDisplay hook as soon as they
+  are finished (ticket 57), not from the screen, which is up to a second old in
+  a background tab. Install it with `python3 scripts/install_talk_hook.py`.
+  Without it the screen is read as before. A tab is also found faster.
+- In talk mode Claude says a line before its first tool, always (ticket 53).
+  Before, only when it expected more than 15 s of work, and it guessed wrong.
+- One timeline of what the phone and the bridge did (ticket 52): `POST /trace`
+  takes the app's events, the bridge adds its own, and
+  `scripts/trace_view.py` prints them, or each spoken message with where its
+  time went. Kept 7 days on the Mac, never keys or request bodies. App 1.35.0.
+- `GET /sessions/live` answers as soon as a Mac tab starts or stops working,
+  or after 25 s (ticket 50). The app's home list keeps one open, so it is
+  right without asking again and again. App 1.33.0.
 - `/messages` has a tool line where the conversation was compacted, with the
   time and the tokens before and after (ticket 48). Older turns move up by
   one per line, so the app reads its saved chats again. App 1.31.1.
@@ -32,6 +52,14 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A permission question with a countdown ("will automatically block this
+  request in 1:59") got a new id every second (ticket 54): taps on Yes were
+  refused, the app said it again and again, and Automatic mode never answered.
+- Unsent text in the Mac tab no longer holds a message from the phone
+  (ticket 51). It is set aside with Claude Code's stash key and comes back
+  after the message. Every message to a tab with a gray hint is also 1 to 2 s
+  faster, since the hint need not be told from a draft. It still waits while
+  Ken types there.
 - The phone stops saying "working in the Mac terminal" as soon as a /compact,
   another slash command or an Esc ends in the Mac tab (ticket 49). It used to
   wait 20 s, because Claude Code writes no end-of-turn line for those.
